@@ -1,0 +1,315 @@
+package com.neoclash.core
+
+import android.content.Context
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import com.neoclash.data.AppPreferences
+import com.neoclash.data.KernelTunParams
+import com.neoclash.data.ProfileRepository
+import com.neoclash.data.UserSettings
+import com.neoclash.go.neoclashcore.Neoclashcore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.SecureRandom
+
+enum class VpnState {
+    STOPPED,
+    STARTING,
+    ACTIVE,
+    STOPPING
+}
+
+data class CoreStatus(
+    val state: VpnState = VpnState.STOPPED,
+    val controllerPort: Int = 0,
+    val mixedPort: Int = 7890,
+    val activeProfileId: String? = null,
+    val activeProfileName: String? = null,
+    val connectedSinceEpochMs: Long? = null,
+    val isPrivateDnsActive: Boolean = false,
+    val lastError: String? = null
+)
+
+class CoreController(
+    private val appContext: Context,
+    private val preferences: AppPreferences,
+    private val profileRepository: ProfileRepository
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+    private val json = Json { encodeDefaults = true }
+
+    // Ephemeral 256-bit secret kept solely in process RAM to block localhost port hijacking by other apps.
+    val controllerSecret: String = generateSecretHex()
+
+    private val _status = MutableStateFlow(CoreStatus())
+    val status: StateFlow<CoreStatus> = _status.asStateFlow()
+
+    private val mihomoDir = File(appContext.filesDir, "mihomo")
+    private val runtimeYamlFile = File(mihomoDir, "runtime.yaml")
+
+    @Volatile
+    private var coreInitialized = false
+
+    private var masterTunPfd: ParcelFileDescriptor? = null
+    private var activeKernelParams: KernelTunParams? = null
+    private var systemDnsSnapshot: List<String> = emptyList()
+    private var onServiceStopRequested: (() -> Unit)? = null
+    private var onCoreActivated: (suspend (String) -> Unit)? = null
+
+    fun attachServiceStopHandler(handler: (() -> Unit)?) {
+        onServiceStopRequested = handler
+    }
+
+    fun attachPostStartHook(hook: (suspend (String) -> Unit)?) {
+        onCoreActivated = hook
+    }
+
+    fun updateNetworkObservations(dnsServers: List<String>, isPrivateDnsActive: Boolean) {
+        systemDnsSnapshot = dnsServers
+        _status.update { it.copy(isPrivateDnsActive = isPrivateDnsActive) }
+    }
+
+    suspend fun startInService(
+        establishTun: (UserSettings) -> ParcelFileDescriptor,
+        onActivated: (UserSettings) -> Unit,
+        onFailureCleanup: () -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val startedProfileId = mutex.withLock {
+            if (_status.value.state == VpnState.ACTIVE || _status.value.state == VpnState.STARTING) {
+                return@withLock null
+            }
+            _status.update { it.copy(state = VpnState.STARTING, lastError = null) }
+
+            var newMasterPfd: ParcelFileDescriptor? = null
+            try {
+                ensureCoreInitializedLocked()
+                val settings = preferences.currentSettings()
+                val profile = resolveActiveProfile(settings)
+                    ?: error("请先添加并选择一个订阅配置")
+                val baseYaml = profileRepository.getYamlFile(profile.id)
+                require(baseYaml.exists() && baseYaml.length() > 0) { "订阅配置文件不存在或为空" }
+
+                val overrideJson = buildOverrideJson(settings, reuseActivePort = false)
+                Neoclashcore.buildConfig(
+                    baseYaml.absolutePath,
+                    runtimeYamlFile.absolutePath,
+                    overrideJson
+                )
+
+                newMasterPfd = establishTun(settings)
+                val childFd = ParcelFileDescriptor.dup(newMasterPfd.fileDescriptor).detachFd()
+                val boundPort = Neoclashcore.applyTunConfig(
+                    runtimeYamlFile.absolutePath,
+                    childFd.toLong()
+                ).toInt()
+
+                masterTunPfd = newMasterPfd
+                activeKernelParams = settings.toKernelTunParams()
+                onActivated(settings)
+
+                _status.value = CoreStatus(
+                    state = VpnState.ACTIVE,
+                    controllerPort = boundPort,
+                    mixedPort = 7890,
+                    activeProfileId = profile.id,
+                    activeProfileName = profile.name,
+                    connectedSinceEpochMs = System.currentTimeMillis(),
+                    isPrivateDnsActive = _status.value.isPrivateDnsActive,
+                    lastError = null
+                )
+                profile.id
+            } catch (t: Throwable) {
+                Log.e("NeoClash", "Core startInService failed", t)
+                runCatching { newMasterPfd?.close() }
+                runCatching { Neoclashcore.suspendCore() }
+                masterTunPfd = null
+                activeKernelParams = null
+                onFailureCleanup()
+                _status.value = CoreStatus(
+                    state = VpnState.STOPPED,
+                    lastError = t.message ?: t.javaClass.simpleName
+                )
+                null
+            }
+        }
+
+        if (startedProfileId != null) {
+            runCatching { onCoreActivated?.invoke(startedProfileId) }
+            maybeBackgroundRefreshStaleProfile()
+        }
+    }
+
+    suspend fun reload(
+        establishTun: ((UserSettings) -> ParcelFileDescriptor)? = null,
+        onTunRebuilt: ((UserSettings) -> Unit)? = null
+    ): Unit = withContext(Dispatchers.IO) {
+        val reloadedProfileId = mutex.withLock {
+            val current = _status.value
+            if (current.state != VpnState.ACTIVE) return@withLock null
+            val currentMaster = masterTunPfd ?: return@withLock null
+
+            try {
+                val settings = preferences.currentSettings()
+                val profile = resolveActiveProfile(settings)
+                    ?: error("当前无可用订阅配置")
+                val baseYaml = profileRepository.getYamlFile(profile.id)
+                require(baseYaml.exists()) { "订阅文件不存在" }
+
+                val overrideJson = buildOverrideJson(settings, reuseActivePort = true)
+                Neoclashcore.buildConfig(
+                    baseYaml.absolutePath,
+                    runtimeYamlFile.absolutePath,
+                    overrideJson
+                )
+
+                val nextKernel = settings.toKernelTunParams()
+                val kernelChanged = nextKernel != activeKernelParams
+
+                val boundPort = if (kernelChanged && establishTun != null) {
+                    val newMaster = establishTun(settings)
+                    try {
+                        val childFd = ParcelFileDescriptor.dup(newMaster.fileDescriptor).detachFd()
+                        val port = Neoclashcore.applyTunConfig(
+                            runtimeYamlFile.absolutePath,
+                            childFd.toLong()
+                        ).toInt()
+                        runCatching { currentMaster.close() }
+                        masterTunPfd = newMaster
+                        activeKernelParams = nextKernel
+                        onTunRebuilt?.invoke(settings)
+                        port
+                    } catch (t: Throwable) {
+                        runCatching { newMaster.close() }
+                        throw t
+                    }
+                } else {
+                    // Kernel TUN parameters unchanged: mint a fresh child FD from the existing masterPfd
+                    // so mihomo can replace its listener without dropping tun0 or recreating VpnService.
+                    val childFd = ParcelFileDescriptor.dup(currentMaster.fileDescriptor).detachFd()
+                    Neoclashcore.applyTunConfig(
+                        runtimeYamlFile.absolutePath,
+                        childFd.toLong()
+                    ).toInt()
+                }
+
+                _status.update {
+                    it.copy(
+                        controllerPort = boundPort,
+                        activeProfileId = profile.id,
+                        activeProfileName = profile.name,
+                        lastError = null
+                    )
+                }
+                profile.id
+            } catch (t: Throwable) {
+                Log.e("NeoClash", "Core reload failed", t)
+                _status.update { it.copy(lastError = "热重载失败: ${t.message}") }
+                null
+            }
+        }
+        if (reloadedProfileId != null) {
+            runCatching { onCoreActivated?.invoke(reloadedProfileId) }
+        }
+    }
+
+    // Safe to call from any state; short-circuits as No-op if already STOPPED or STOPPING.
+    fun requestStop() {
+        val st = _status.value.state
+        if (st == VpnState.STOPPED || st == VpnState.STOPPING) return
+        scope.launch { stopAndTeardown() }
+    }
+
+    suspend fun stopAndTeardown() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val st = _status.value.state
+            if (st == VpnState.STOPPED || st == VpnState.STOPPING) return@withLock
+            _status.update { it.copy(state = VpnState.STOPPING) }
+
+            runCatching { Neoclashcore.suspendCore() }
+            runCatching { masterTunPfd?.close() }
+            masterTunPfd = null
+            activeKernelParams = null
+            onServiceStopRequested?.invoke()
+
+            _status.value = CoreStatus(state = VpnState.STOPPED)
+        }
+    }
+
+    private fun ensureCoreInitializedLocked() {
+        if (coreInitialized) return
+        mihomoDir.mkdirs()
+        ensureCountryMmdbPresent()
+        Neoclashcore.initCore(mihomoDir.absolutePath, 180L)
+        coreInitialized = true
+    }
+
+    // Copies the ~280KB Country-only-cn-private.mmdb out of APK assets so GEOIP,CN rules
+    // never stall trying to download GeoIP databases over a cold 5G connection before nodes start.
+    private fun ensureCountryMmdbPresent() {
+        val target = File(mihomoDir, "Country.mmdb")
+        appContext.assets.open("Country.mmdb").use { input ->
+            val assetBytes = input.readBytes()
+            if (!target.exists() || target.length() != assetBytes.size.toLong()) {
+                val tmp = File(mihomoDir, "Country.mmdb.tmp")
+                tmp.writeBytes(assetBytes)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(assetBytes)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveActiveProfile(settings: UserSettings) =
+        profileRepository.getProfile(settings.activeProfileId)
+            ?: profileRepository.profiles.value.firstOrNull()?.also { fallback ->
+                preferences.setActiveProfileId(fallback.id)
+            }
+
+    private fun buildOverrideJson(settings: UserSettings, reuseActivePort: Boolean): String {
+        val port = if (reuseActivePort) _status.value.controllerPort else 0
+        val cfg = settings.toOverrideConfig(
+            controllerPort = port,
+            controllerSecret = controllerSecret,
+            systemDnsServers = systemDnsSnapshot
+        )
+        return json.encodeToString(cfg)
+    }
+
+    private fun maybeBackgroundRefreshStaleProfile() {
+        scope.launch {
+            val settings = preferences.currentSettings()
+            if (!settings.autoUpdateOnConnect) return@launch
+            val profile = resolveActiveProfile(settings) ?: return@launch
+            val updated = runCatching {
+                profileRepository.updateIfStale(
+                    profileId = profile.id,
+                    useLocalProxy = true,
+                    mixedPort = _status.value.mixedPort
+                )
+            }.getOrDefault(false)
+            if (updated) {
+                reload()
+            }
+        }
+    }
+
+    private fun generateSecretHex(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+}

@@ -1,0 +1,3 @@
+-keep class com.neoclash.go.** { *; }
+-keep class go.** { *; }
+-dontwarn go.**

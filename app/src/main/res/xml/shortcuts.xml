@@ -1,0 +1,37 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_shield"
+        android:shortcutId="vpn_connect"
+        android:shortcutLongLabel="@string/shortcut_connect_long"
+        android:shortcutShortLabel="@string/shortcut_connect_short">
+        <intent
+            android:action="com.neoclash.shortcut.CONNECT"
+            android:targetClass="com.neoclash.control.ExternalControlActivity"
+            android:targetPackage="com.neoclash" />
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_shield"
+        android:shortcutId="vpn_disconnect"
+        android:shortcutLongLabel="@string/shortcut_disconnect_long"
+        android:shortcutShortLabel="@string/shortcut_disconnect_short">
+        <intent
+            android:action="com.neoclash.shortcut.DISCONNECT"
+            android:targetClass="com.neoclash.control.ExternalControlActivity"
+            android:targetPackage="com.neoclash" />
+    </shortcut>
+
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_shield"
+        android:shortcutId="vpn_toggle"
+        android:shortcutLongLabel="@string/shortcut_toggle_long"
+        android:shortcutShortLabel="@string/shortcut_toggle_short">
+        <intent
+            android:action="com.neoclash.shortcut.TOGGLE"
+            android:targetClass="com.neoclash.control.ExternalControlActivity"
+            android:targetPackage="com.neoclash" />
+    </shortcut>
+</shortcuts>

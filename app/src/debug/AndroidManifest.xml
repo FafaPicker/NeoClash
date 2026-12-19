@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name="com.neoclash.debug.DebugBootstrapReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.neoclash.debug.BOOTSTRAP" />
+                <action android:name="com.neoclash.debug.STATUS" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

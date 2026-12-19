@@ -1,0 +1,20 @@
+# Keystore & signing credentials (never commit)
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# Local IDE / SDK paths
+local.properties
+.idea/
+*.iml
+
+# Gradle / Kotlin build caches & outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Compiled Go AAR artifact (reproducible via core/scripts/build_aar.ps1)
+app/libs/*.aar
+app/libs/*.jar
