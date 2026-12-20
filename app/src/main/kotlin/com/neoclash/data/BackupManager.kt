@@ -12,7 +12,8 @@ import java.io.IOException
 @Serializable
 data class BackupProfileEntry(
     val name: String,
-    val url: String = ""
+    val url: String = "",
+    val yamlContent: String = ""
 )
 
 @Serializable
@@ -81,13 +82,20 @@ object BackupManager {
         profiles: List<SubscriptionProfile>,
         settings: UserSettings,
         redactUrls: Boolean,
-        exportedAtEpochMs: Long = System.currentTimeMillis()
+        exportedAtEpochMs: Long = System.currentTimeMillis(),
+        rawYamlLoader: (String) -> String? = { null }
     ): String {
         val exportedProfiles = if (redactUrls) {
             emptyList()
         } else {
-            profiles.filter { it.url.isNotBlank() }
-                .map { BackupProfileEntry(name = it.name, url = it.url) }
+            profiles.mapNotNull { profile ->
+                if (profile.url.isNotBlank()) {
+                    BackupProfileEntry(name = profile.name, url = profile.url)
+                } else {
+                    val yaml = rawYamlLoader(profile.id)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    BackupProfileEntry(name = profile.name, url = "", yamlContent = yaml)
+                }
+            }
         }
         val doc = BackupDocument(
             schemaVersion = 1,
@@ -136,28 +144,44 @@ object BackupManager {
             )
         }
 
-        val existingUrls = profileRepository.profiles.value.map { it.url }.toSet()
+        val existingUrls = profileRepository.profiles.value.mapNotNull { it.url.takeIf(String::isNotBlank) }.toSet()
+        val existingLocalNames = profileRepository.profiles.value
+            .filter { it.url.isBlank() }
+            .map { it.name }
+            .toSet()
         var imported = 0
         var failed = 0
         var firstImportedId: String? = null
 
         for (entry in doc.profiles) {
             val cleanUrl = entry.url.trim()
-            if (cleanUrl.isEmpty() || cleanUrl in existingUrls) continue
-            val res = runCatching {
-                profileRepository.fetchAndSaveProfile(
-                    name = entry.name,
-                    url = cleanUrl,
-                    useLocalProxy = useLocalProxy,
-                    mixedPort = mixedPort
-                )
-            }
-            val saved = res.getOrNull()
-            if (saved != null) {
-                imported++
-                if (firstImportedId == null) firstImportedId = saved.id
-            } else {
-                failed++
+            if (cleanUrl.isNotEmpty()) {
+                if (cleanUrl in existingUrls) continue
+                val saved = runCatching {
+                    profileRepository.fetchAndSaveProfile(
+                        name = entry.name,
+                        url = cleanUrl,
+                        useLocalProxy = useLocalProxy,
+                        mixedPort = mixedPort
+                    )
+                }.getOrNull()
+                if (saved != null) {
+                    imported++
+                    if (firstImportedId == null) firstImportedId = saved.id
+                } else {
+                    failed++
+                }
+            } else if (entry.yamlContent.isNotBlank()) {
+                if (entry.name in existingLocalNames) continue
+                val saved = runCatching {
+                    profileRepository.importRawYaml(entry.name, entry.yamlContent)
+                }.getOrNull()
+                if (saved != null) {
+                    imported++
+                    if (firstImportedId == null) firstImportedId = saved.id
+                } else {
+                    failed++
+                }
             }
         }
 

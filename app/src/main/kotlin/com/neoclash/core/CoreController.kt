@@ -84,6 +84,7 @@ class CoreController(
 
     suspend fun startInService(
         establishTun: (UserSettings) -> ParcelFileDescriptor,
+        onPrepareNetwork: () -> Unit = {},
         onActivated: (UserSettings) -> Unit,
         onFailureCleanup: () -> Unit
     ) = withContext(Dispatchers.IO) {
@@ -96,6 +97,8 @@ class CoreController(
             var newMasterPfd: ParcelFileDescriptor? = null
             try {
                 ensureCoreInitializedLocked()
+                // Seed physical network DNS observations before generating overrideJson on cold start.
+                onPrepareNetwork()
                 val settings = preferences.currentSettings()
                 val profile = resolveActiveProfile(settings)
                     ?: error("请先添加并选择一个订阅配置")
@@ -248,6 +251,15 @@ class CoreController(
         }
     }
 
+    /**
+     * Releases Go heap pages only if the core has already been initialized, preventing memory-pressure
+     * callbacks while STOPPED from lazily loading libgojni.so into RAM.
+     */
+    fun trimMemoryIfInitialized() {
+        if (!coreInitialized) return
+        runCatching { Neoclashcore.freeMemory() }
+    }
+
     private fun ensureCoreInitializedLocked() {
         if (coreInitialized) return
         mihomoDir.mkdirs()
@@ -256,19 +268,31 @@ class CoreController(
         coreInitialized = true
     }
 
-    // Copies the ~280KB Country-only-cn-private.mmdb out of APK assets so GEOIP,CN rules
-    // never stall trying to download GeoIP databases over a cold 5G connection before nodes start.
+    // Copies the ~280KB Country-only-cn-private.mmdb out of APK assets without buffering the whole
+    // file into the Java heap on every cold start.
     private fun ensureCountryMmdbPresent() {
         val target = File(mihomoDir, "Country.mmdb")
+        val assetLength = runCatching {
+            appContext.assets.openFd("Country.mmdb").use { it.length }
+        }.getOrNull()
+        val alreadyPresent = if (assetLength != null && assetLength > 0L) {
+            target.exists() && target.length() == assetLength
+        } else {
+            target.exists() && target.length() > 1024L
+        }
+        if (alreadyPresent) return
+
+        val tmp = File(mihomoDir, "Country.mmdb.tmp")
         appContext.assets.open("Country.mmdb").use { input ->
-            val assetBytes = input.readBytes()
-            if (!target.exists() || target.length() != assetBytes.size.toLong()) {
-                val tmp = File(mihomoDir, "Country.mmdb.tmp")
-                tmp.writeBytes(assetBytes)
-                if (!tmp.renameTo(target)) {
-                    target.writeBytes(assetBytes)
-                    tmp.delete()
-                }
+            tmp.outputStream().use { output ->
+                input.copyTo(output, bufferSize = 8192)
+            }
+        }
+        if (!tmp.renameTo(target)) {
+            target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
             }
         }
     }

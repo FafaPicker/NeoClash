@@ -7,8 +7,20 @@ import com.neoclash.data.AppListRepository
 import com.neoclash.data.AppPreferences
 import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProxySnapshotStore
+import okhttp3.OkHttpClient
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 class NeoClashApp : Application() {
+
+    // Share one dispatcher and connection pool across loopback API calls and subscription fetches.
+    private val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
 
     lateinit var preferences: AppPreferences
         private set
@@ -31,13 +43,14 @@ class NeoClashApp : Application() {
     override fun onCreate() {
         super.onCreate()
         preferences = AppPreferences(this)
-        profileRepository = ProfileRepository(this)
+        profileRepository = ProfileRepository(this, baseHttpClient = sharedHttpClient)
         appListRepository = AppListRepository(this)
         proxySnapshotStore = ProxySnapshotStore(this)
         coreController = CoreController(this, preferences, profileRepository)
         apiClient = MihomoApiClient(
             portProvider = { coreController.status.value.controllerPort },
-            secret = coreController.controllerSecret
+            secret = coreController.controllerSecret,
+            baseHttpClient = sharedHttpClient
         )
         // Replay any offline node pre-selections immediately after mihomo becomes ACTIVE
         // and refresh the cached snapshot for future offline browsing.
@@ -50,6 +63,15 @@ class NeoClashApp : Application() {
                 val fullSnapshot = apiClient.fetchProxies(includeGlobal = true)
                 proxySnapshotStore.saveLiveSnapshot(profileId, fullSnapshot)
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+            sharedHttpClient.connectionPool.evictAll()
+            coreController.trimMemoryIfInitialized()
         }
     }
 }

@@ -15,21 +15,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class NeoTileService : TileService() {
 
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observeJob: Job? = null
+    private val shieldIcon: Icon by lazy { Icon.createWithResource(this, R.drawable.ic_tile_shield) }
 
     override fun onStartListening() {
         super.onStartListening()
         val core = (application as NeoClashApp).coreController
         observeJob?.cancel()
         observeJob = tileScope.launch {
-            core.status.collect { status ->
-                renderTile(status.state, status.activeProfileName)
-            }
+            core.status
+                .map { it.state to it.activeProfileName }
+                .distinctUntilChanged()
+                .collect { (state, profileName) ->
+                    renderTile(state, profileName)
+                }
         }
     }
 
@@ -76,7 +82,7 @@ class NeoTileService : TileService() {
 
     private fun renderTile(state: VpnState, profileName: String?) {
         val tile = qsTile ?: return
-        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_shield)
+        tile.icon = shieldIcon
         when (state) {
             VpnState.ACTIVE -> {
                 tile.state = Tile.STATE_ACTIVE

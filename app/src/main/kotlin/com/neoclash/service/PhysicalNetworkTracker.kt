@@ -9,6 +9,7 @@ import android.net.NetworkRequest
 import com.neoclash.go.neoclashcore.Neoclashcore
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 
 class PhysicalNetworkTracker(
@@ -17,6 +18,7 @@ class PhysicalNetworkTracker(
 ) {
     private val cm = context.getSystemService(ConnectivityManager::class.java)
     private val trackedNetworks = ConcurrentHashMap<Network, NetworkState>()
+    private val evaluator = PrimaryNetworkChangeEvaluator<Network>()
 
     @Volatile
     private var registered = false
@@ -79,22 +81,34 @@ class PhysicalNetworkTracker(
         if (!registered) return
         runCatching { cm.unregisterNetworkCallback(callback) }
         trackedNetworks.clear()
+        synchronized(evaluator) { evaluator.reset() }
         currentPrimary = null
         registered = false
     }
 
+    fun currentPrimaryNetwork(): Network? = currentPrimary
+
     private fun reevaluatePrimary(resetOnSwitch: Boolean) {
         val candidate = selectBestNetwork()
         val state = candidate?.let { trackedNetworks[it] }
-        val dnsList = extractPureIpDns(state?.linkProperties)
+        val dnsList = extractPublicIpDns(state?.linkProperties?.dnsServers.orEmpty())
         val privateDnsActive = state?.linkProperties?.isPrivateDnsActive == true
 
-        val switched = candidate != null && currentPrimary != null && candidate != currentPrimary
+        val decision = synchronized(evaluator) {
+            evaluator.evaluate(
+                candidate = candidate,
+                dnsList = dnsList,
+                privateDnsActive = privateDnsActive,
+                allowResetOnSwitch = resetOnSwitch
+            )
+        }
         currentPrimary = candidate
-        onPrimaryNetworkChanged(candidate, dnsList, privateDnsActive)
+        if (decision.shouldNotify) {
+            onPrimaryNetworkChanged(candidate, dnsList, privateDnsActive)
+        }
 
-        if (switched && resetOnSwitch) {
-            // Drop stale sockets bound to the previous interface IP (e.g. Wi-Fi -> 5G) so QUIC/TCP
+        if (decision.shouldResetConnections) {
+            // Drop stale sockets bound to the previous interface IP (e.g. Wi-Fi -> gap -> 5G) so QUIC/TCP
             // recovers immediately instead of hanging until timeout.
             Neoclashcore.resetConnections()
         }
@@ -117,13 +131,89 @@ class PhysicalNetworkTracker(
         else -> 0
     }
 
-    private fun extractPureIpDns(lp: LinkProperties?): List<String> {
-        if (lp == null) return emptyList()
-        return lp.dnsServers
-            .asSequence()
-            .filter { it is Inet4Address || it is Inet6Address }
-            .mapNotNull { it.hostAddress?.substringBefore('%') }
-            .distinct()
-            .toList()
+    internal data class ObservationSnapshot<T>(
+        val network: T?,
+        val dnsList: List<String>,
+        val privateDnsActive: Boolean
+    )
+
+    internal data class EvaluationDecision(
+        val shouldNotify: Boolean,
+        val shouldResetConnections: Boolean
+    )
+
+    /**
+     * Tracks the last non-null physical network independently of transient null gaps during Wi-Fi -> 5G
+     * handoffs, and suppresses duplicate callbacks triggered by RSSI/bandwidth fluctuations.
+     */
+    internal class PrimaryNetworkChangeEvaluator<T> {
+        private var lastActivePrimary: T? = null
+        private var lastEmitted: ObservationSnapshot<T>? = null
+
+        fun evaluate(
+            candidate: T?,
+            dnsList: List<String>,
+            privateDnsActive: Boolean,
+            allowResetOnSwitch: Boolean
+        ): EvaluationDecision {
+            val previousActive = lastActivePrimary
+            val switched = candidate != null && previousActive != null && candidate != previousActive
+            if (candidate != null) {
+                lastActivePrimary = candidate
+            }
+            val nextSnapshot = ObservationSnapshot(candidate, dnsList, privateDnsActive)
+            val shouldNotify = nextSnapshot != lastEmitted
+            if (shouldNotify) {
+                lastEmitted = nextSnapshot
+            }
+            return EvaluationDecision(
+                shouldNotify = shouldNotify,
+                shouldResetConnections = switched && allowResetOnSwitch
+            )
+        }
+
+        fun reset() {
+            lastActivePrimary = null
+            lastEmitted = null
+        }
+    }
+
+    companion object {
+        // Excludes LAN/private/CGNAT/Fake-IP ranges so Wi-Fi gateway DNS IPs never stall after moving to 5G.
+        fun isPublicUnicastDnsIp(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return false
+            }
+            val bytes = addr.address
+            return when (addr) {
+                is Inet4Address -> {
+                    val b0 = bytes[0].toInt() and 0xFF
+                    val b1 = bytes[1].toInt() and 0xFF
+                    val isCgnat = b0 == 100 && b1 in 64..127
+                    val isBenchmarkOrFakeIp = b0 == 198 && b1 in 18..19
+                    !isCgnat && !isBenchmarkOrFakeIp
+                }
+                is Inet6Address -> {
+                    val b0 = bytes[0].toInt() and 0xFF
+                    val isUniqueLocal = (b0 and 0xFE) == 0xFC
+                    !isUniqueLocal
+                }
+                else -> false
+            }
+        }
+
+        fun extractPublicIpDns(addresses: Iterable<InetAddress>): List<String> {
+            return addresses
+                .asSequence()
+                .filter { isPublicUnicastDnsIp(it) }
+                .mapNotNull { it.hostAddress?.substringBefore('%') }
+                .distinct()
+                .toList()
+        }
     }
 }

@@ -1,6 +1,7 @@
 package neoclashcore
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -24,13 +25,24 @@ const (
 	defaultGoGC          = 50
 	defaultMemLimitMB    = 180
 	controllerReadyLimit = 500 * time.Millisecond
+	postApplyScavengeDelay = 3 * time.Second
 )
+
+type stagedParsedConfig struct {
+	path string
+	hash [sha256.Size]byte
+	cfg  *config.Config
+}
 
 var (
 	initOnce         sync.Once
 	initErr          error
 	coreMu           sync.Mutex
+	stageMu          sync.Mutex
+	stagedCfg        *stagedParsedConfig
 	running          atomic.Bool
+	applySeq         atomic.Uint64
+	scavengeTimer    *time.Timer
 	activePort       int
 	activeSecret     string
 	controllerActive bool
@@ -57,7 +69,8 @@ func InitCore(homeDir string, memLimitMB int64) error {
 	return initErr
 }
 
-// BuildConfig runs the 4-stage YAML override pipeline, validates via mihomo parser, and writes atomically.
+// BuildConfig runs the 4-stage YAML override pipeline, validates via mihomo parser, writes atomically,
+// and stages the parsed *config.Config for single-use consumption by ApplyTunConfig.
 func BuildConfig(basePath string, outPath string, overrideJson string) error {
 	baseYAML, err := os.ReadFile(basePath)
 	if err != nil {
@@ -67,11 +80,15 @@ func BuildConfig(basePath string, outPath string, overrideJson string) error {
 	if err != nil {
 		return err
 	}
+	if !opts.AllowGeoSite && hasLocalGeoSite() {
+		opts.AllowGeoSite = true
+	}
 	patched, err := PatchConfigBytes(baseYAML, opts)
 	if err != nil {
 		return err
 	}
-	if _, err := executor.ParseWithBytes(patched); err != nil {
+	parsedCfg, err := executor.ParseWithBytes(patched)
+	if err != nil {
 		return fmt.Errorf("mihomo config validation failed: %w", err)
 	}
 
@@ -86,6 +103,7 @@ func BuildConfig(basePath string, outPath string, overrideJson string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("commit runtime config: %w", err)
 	}
+	storeStagedConfig(outPath, sha256.Sum256(patched), parsedCfg)
 	return nil
 }
 
@@ -100,10 +118,13 @@ func ApplyTunConfig(runtimeYamlPath string, detachedFd int) (int, error) {
 		_ = closeRawFd(detachedFd)
 		return 0, fmt.Errorf("read runtime yaml: %w", err)
 	}
-	cfg, err := executor.ParseWithBytes(raw)
-	if err != nil {
-		_ = closeRawFd(detachedFd)
-		return 0, fmt.Errorf("parse runtime yaml: %w", err)
+	cfg := takeStagedConfig(runtimeYamlPath, sha256.Sum256(raw))
+	if cfg == nil {
+		cfg, err = executor.ParseWithBytes(raw)
+		if err != nil {
+			_ = closeRawFd(detachedFd)
+			return 0, fmt.Errorf("parse runtime yaml: %w", err)
+		}
 	}
 
 	if detachedFd >= 0 {
@@ -127,6 +148,7 @@ func ApplyTunConfig(runtimeYamlPath string, detachedFd int) (int, error) {
 		return 0, errors.New("mihomo tun listener failed to start")
 	}
 	running.Store(true)
+	schedulePostApplyScavengeLocked()
 	return port, nil
 }
 
@@ -135,6 +157,8 @@ func SuspendCore() error {
 	coreMu.Lock()
 	defer coreMu.Unlock()
 
+	cancelPostApplyScavengeLocked()
+	clearStagedConfig()
 	if err := applyDormantConfig(); err != nil {
 		return err
 	}
@@ -157,8 +181,79 @@ func ResetConnections() {
 
 // FreeMemory triggers GC and returns unused physical pages to Android on memory pressure callbacks.
 func FreeMemory() {
+	clearStagedConfig()
 	runtime.GC()
 	debug.FreeOSMemory()
+}
+
+func hasLocalGeoSite() bool {
+	candidates := []string{C.Path.GeoSite()}
+	if home := C.Path.HomeDir(); home != "" {
+		candidates = append(
+			candidates,
+			filepath.Join(home, "geosite.dat"),
+			filepath.Join(home, "GeoSite.dat"),
+		)
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func storeStagedConfig(path string, hash [sha256.Size]byte, cfg *config.Config) {
+	stageMu.Lock()
+	stagedCfg = &stagedParsedConfig{
+		path: filepath.Clean(path),
+		hash: hash,
+		cfg:  cfg,
+	}
+	stageMu.Unlock()
+}
+
+func takeStagedConfig(path string, hash [sha256.Size]byte) *config.Config {
+	stageMu.Lock()
+	defer stageMu.Unlock()
+	if stagedCfg == nil {
+		return nil
+	}
+	candidate := stagedCfg
+	// Always consume or clear so stale parsed trees never remain pinned in memory.
+	stagedCfg = nil
+	if candidate.path == filepath.Clean(path) && candidate.hash == hash {
+		return candidate.cfg
+	}
+	return nil
+}
+
+func clearStagedConfig() {
+	stageMu.Lock()
+	stagedCfg = nil
+	stageMu.Unlock()
+}
+
+// Return short-lived YAML/rule parsing spikes to the OS once startup settles.
+func schedulePostApplyScavengeLocked() {
+	cancelPostApplyScavengeLocked()
+	seq := applySeq.Add(1)
+	scavengeTimer = time.AfterFunc(postApplyScavengeDelay, func() {
+		if running.Load() && applySeq.Load() == seq {
+			FreeMemory()
+		}
+	})
+}
+
+func cancelPostApplyScavengeLocked() {
+	applySeq.Add(1)
+	if scavengeTimer != nil {
+		scavengeTimer.Stop()
+		scavengeTimer = nil
+	}
 }
 
 // IsRunning reports whether mihomo currently runs an active profile rather than the dormant baseline.

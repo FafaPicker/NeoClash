@@ -25,6 +25,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 
@@ -51,15 +53,32 @@ class NeoVpnService : VpnService() {
             stopSelfCleanly()
         }
         NeoVpnService.ensureNotificationChannel(this)
+        // Keep the foreground notification synced across start, hot reload, and background auto-refresh.
+        serviceScope.launch {
+            coreController.status
+                .map { it.state to it.activeProfileName }
+                .distinctUntilChanged()
+                .collect { (state, profileName) ->
+                    if (state == VpnState.ACTIVE) {
+                        updateNotificationForActive(profileName)
+                    }
+                }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Must promote immediately on the first line to satisfy Android 14+ foreground timeout rules
         // before dispatching heavy config parsing onto Dispatchers.IO.
+        val current = coreController.status.value
+        val initialText = when {
+            intent?.action == ACTION_STOP -> "正在断开代理..."
+            current.state == VpnState.ACTIVE -> "运行中 · ${current.activeProfileName ?: "已连接"}"
+            else -> "正在启动代理..."
+        }
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildStatusNotification("正在启动代理..."),
+            buildStatusNotification(initialText),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         )
 
@@ -67,29 +86,45 @@ class NeoVpnService : VpnService() {
             ACTION_STOP -> {
                 serviceScope.launch {
                     coreController.stopAndTeardown()
+                    // Also tear down if state was already STOPPED to avoid leaving a ghost foreground notification.
+                    if (coreController.status.value.state == VpnState.STOPPED) {
+                        stopSelfCleanly()
+                    }
                 }
             }
             ACTION_RELOAD -> {
                 serviceScope.launch {
                     coreController.reload(
                         establishTun = { settings -> establishTunInterface(settings) },
-                        onTunRebuilt = { updateNotificationForActive() }
+                        onTunRebuilt = { updateNotificationForActive(coreController.status.value.activeProfileName) }
                     )
+                    if (coreController.status.value.state == VpnState.ACTIVE) {
+                        updateNotificationForActive(coreController.status.value.activeProfileName)
+                    } else if (coreController.status.value.state == VpnState.STOPPED) {
+                        stopSelfCleanly()
+                    }
                 }
             }
             else -> {
                 serviceScope.launch {
                     coreController.startInService(
                         establishTun = { settings -> establishTunInterface(settings) },
+                        onPrepareNetwork = { networkTracker.start() },
                         onActivated = {
-                            networkTracker.start()
-                            updateNotificationForActive()
+                            setUnderlyingNetworks(networkTracker.currentPrimaryNetwork()?.let { arrayOf(it) })
+                            updateNotificationForActive(coreController.status.value.activeProfileName)
                         },
                         onFailureCleanup = {
                             networkTracker.stop()
                             stopSelfCleanly()
                         }
                     )
+                    val after = coreController.status.value
+                    if (after.state == VpnState.ACTIVE) {
+                        updateNotificationForActive(after.activeProfileName)
+                    } else if (after.state == VpnState.STOPPED) {
+                        stopSelfCleanly()
+                    }
                 }
             }
         }
@@ -175,26 +210,28 @@ class NeoVpnService : VpnService() {
                 }
             }
             PerAppMode.WHITELIST -> {
+                val candidates = settings.perAppPackages.filter { it != packageName }
+                require(candidates.isNotEmpty()) {
+                    "分应用白名单为空，请先勾选至少 1 个应用或关闭分应用代理"
+                }
                 var added = false
-                for (pkg in settings.perAppPackages) {
-                    if (pkg != packageName) {
-                        runCatching {
-                            builder.addAllowedApplication(pkg)
-                            added = true
-                        }
+                for (pkg in candidates) {
+                    runCatching {
+                        builder.addAllowedApplication(pkg)
+                        added = true
                     }
                 }
-                if (!added) {
-                    builder.addDisallowedApplication(packageName)
+                // Refuse to fall back to global proxying if every whitelisted app was uninstalled.
+                check(added) {
+                    "白名单内选中的应用均已卸载，已中止连接以防流量全局走代理"
                 }
             }
         }
     }
 
-    private fun updateNotificationForActive() {
-        val profileName = coreController.status.value.activeProfileName ?: "已连接"
+    private fun updateNotificationForActive(profileName: String?) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildStatusNotification("运行中 · $profileName"))
+        nm.notify(NOTIFICATION_ID, buildStatusNotification("运行中 · ${profileName ?: "已连接"}"))
     }
 
     private fun stopSelfCleanly() {

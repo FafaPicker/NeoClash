@@ -56,8 +56,11 @@ import com.neoclash.ui.common.SubscriptionUserInfoView
 import com.neoclash.ui.common.formatBytes
 import com.neoclash.ui.common.formatDuration
 import com.neoclash.ui.common.formatRate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -68,7 +71,6 @@ fun HomeScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val coreStatus by app.coreController.status.collectAsStateWithLifecycle()
@@ -78,36 +80,6 @@ fun HomeScreen(
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var isRefreshingSub by remember { mutableStateOf(false) }
     var profileMenuExpanded by remember { mutableStateOf(false) }
-    var elapsedMs by remember { mutableLongStateOf(0L) }
-    var traffic by remember { mutableStateOf(TrafficSample(0L, 0L, 0L, 0L)) }
-
-    // Tick uptime only while VPN is ACTIVE and HomeScreen is on screen.
-    LaunchedEffect(coreStatus.state, coreStatus.connectedSinceEpochMs) {
-        val since = coreStatus.connectedSinceEpochMs
-        if (coreStatus.state == VpnState.ACTIVE && since != null) {
-            while (true) {
-                elapsedMs = System.currentTimeMillis() - since
-                delay(1000L)
-            }
-        } else {
-            elapsedMs = 0L
-        }
-    }
-
-    // Bind /traffic WebSocket strictly to STARTED lifecycle so backgrounding drops WS overhead to 0.
-    LaunchedEffect(lifecycleOwner, coreStatus.state, coreStatus.controllerPort) {
-        if (coreStatus.state != VpnState.ACTIVE || coreStatus.controllerPort <= 0) {
-            traffic = TrafficSample(0L, 0L, 0L, 0L)
-            return@LaunchedEffect
-        }
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            app.apiClient.trafficFlow()
-                .catch { /* Ignore transient disconnect when core stops */ }
-                .collect { raw ->
-                    MihomoApiClient.parseTrafficSample(raw)?.let { traffic = it }
-                }
-        }
-    }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -167,10 +139,7 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     if (coreStatus.state == VpnState.ACTIVE) {
-                        Text(
-                            formatDuration(elapsedMs),
-                            style = MaterialTheme.typography.titleMedium
-                        )
+                        ActiveUptimeText(connectedSinceEpochMs = coreStatus.connectedSinceEpochMs)
                     }
                 }
 
@@ -235,42 +204,12 @@ fun HomeScreen(
             }
         }
 
-        // 2. Live traffic meter (visible only when STARTED; zero background cost)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text("下行速率", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(
-                        if (coreStatus.state == VpnState.ACTIVE) formatRate(traffic.downBps) else "0 B/s",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        "累计 ${formatBytes(traffic.downTotalBytes)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text("上行速率", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(
-                        if (coreStatus.state == VpnState.ACTIVE) formatRate(traffic.upBps) else "0 B/s",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        "累计 ${formatBytes(traffic.upTotalBytes)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
+        // 2. Live traffic meter isolated in its own composable so 1Hz updates never recompose HomeScreen.
+        LiveTrafficCard(
+            apiClient = app.apiClient,
+            isActive = coreStatus.state == VpnState.ACTIVE,
+            controllerPort = coreStatus.controllerPort
+        )
 
         // 3. Proxy mode segmented selector
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -395,5 +334,91 @@ fun HomeScreen(
         }
 
         Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ActiveUptimeText(connectedSinceEpochMs: Long?) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var elapsedMs by remember { mutableLongStateOf(0L) }
+
+    // Single-process foreground service prevents Cached Freezer from stopping HomeScreen loops on screen-off,
+    // so bind the 1s timer strictly to Lifecycle.State.STARTED.
+    LaunchedEffect(lifecycleOwner, connectedSinceEpochMs) {
+        if (connectedSinceEpochMs == null) {
+            elapsedMs = 0L
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                elapsedMs = System.currentTimeMillis() - connectedSinceEpochMs
+                delay(1000L)
+            }
+        }
+    }
+
+    Text(
+        formatDuration(elapsedMs),
+        style = MaterialTheme.typography.titleMedium
+    )
+}
+
+@Composable
+private fun LiveTrafficCard(
+    apiClient: MihomoApiClient,
+    isActive: Boolean,
+    controllerPort: Int
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var traffic by remember { mutableStateOf(TrafficSample(0L, 0L, 0L, 0L)) }
+
+    LaunchedEffect(lifecycleOwner, isActive, controllerPort) {
+        if (!isActive || controllerPort <= 0) {
+            traffic = TrafficSample(0L, 0L, 0L, 0L)
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            apiClient.trafficFlow()
+                .mapNotNull(MihomoApiClient::parseTrafficSample)
+                .flowOn(Dispatchers.Default)
+                .catch { /* Ignore transient disconnect when core stops */ }
+                .collect { traffic = it }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text("下行速率", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (isActive) formatRate(traffic.downBps) else "0 B/s",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    "累计 ${formatBytes(traffic.downTotalBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text("上行速率", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (isActive) formatRate(traffic.upBps) else "0 B/s",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    "累计 ${formatBytes(traffic.upTotalBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }

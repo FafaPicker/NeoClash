@@ -68,6 +68,7 @@ proxy-providers:
     type: http
     url: https://example.invalid/sub
     path: ./sub.yaml
+    interval: 600
     health-check:
       enable: true
       interval: 180
@@ -78,6 +79,13 @@ rule-providers:
     format: mrs
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs
     path: ./rules/reject.mrs
+    interval: 300
+  cdnRule:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://cdn.example.invalid/rules/cn.mrs
+    path: ./rules/cn.mrs
   mirrored:
     type: http
     behavior: domain
@@ -85,6 +93,7 @@ rule-providers:
     url: https://mirror.example.invalid/https://raw.githubusercontent.com/example/a.mrs
     proxy: DIRECT
 rules:
+  - GEOSITE,cn,DIRECT
   - DOMAIN-SUFFIX,example.org,ProxySelect
   - MATCH,ProxySelect
 `
@@ -98,7 +107,7 @@ rules:
 		TunMtu:               1500,
 		EnableIpv6:           false,
 		EnableDnsOverride:    true,
-		SystemDnsServers:     []string{"192.168.31.1", "invalid-host", "192.168.31.1"},
+		SystemDnsServers:     []string{"192.168.31.1", "100.64.0.1", "211.136.192.6", "invalid-host", "211.136.192.6"},
 		CustomDomesticDirect: true,
 		PrependRules:         []string{"DOMAIN-SUFFIX,internal.corp,DIRECT"},
 		MinTestIntervalSec:   1800,
@@ -167,45 +176,70 @@ rules:
 		}
 	}
 
-	// Verify proxy-provider health-check clamping.
-	pp := doc["proxy-providers"].(map[string]any)["SubOne"].(map[string]any)["health-check"].(map[string]any)
+	profileMap := doc["profile"].(map[string]any)
+	if profileMap["store-selected"] != true || profileMap["store-fake-ip"] != false {
+		t.Fatalf("expected store-selected=true and store-fake-ip=false, got %#v", profileMap)
+	}
+
+	// Verify proxy-provider update interval & health-check clamping without proxy cycle injection.
+	ppEntry := doc["proxy-providers"].(map[string]any)["SubOne"].(map[string]any)
+	if ppEntry["interval"] != defaultMinProviderInterval {
+		t.Fatalf("expected proxy-provider interval=%d, got %v", defaultMinProviderInterval, ppEntry["interval"])
+	}
+	if _, hasProxy := ppEntry["proxy"]; hasProxy {
+		t.Fatalf("proxy-provider should not gain proxy=primaryGroup to avoid cycles")
+	}
+	pp := ppEntry["health-check"].(map[string]any)
 	if pp["lazy"] != true || pp["interval"] != 1800 {
 		t.Fatalf("unexpected proxy-provider health-check: %#v", pp)
 	}
 
-	// Verify rule-provider mirror & proxy injection without double-prefixing.
+	// Verify rule-provider mirror, interval clamping, and universal proxy injection without double-prefixing.
 	rp := doc["rule-providers"].(map[string]any)
 	rejectRP := rp["reject"].(map[string]any)
 	if rejectRP["proxy"] != "ProxySelect" {
 		t.Fatalf("expected reject rule-provider proxy=ProxySelect, got %v", rejectRP["proxy"])
 	}
+	if rejectRP["interval"] != defaultMinProviderInterval {
+		t.Fatalf("expected reject rule-provider interval=%d, got %v", defaultMinProviderInterval, rejectRP["interval"])
+	}
 	if !strings.HasPrefix(rejectRP["url"].(string), "https://mirror.example.invalid/https://raw.githubusercontent.com/") {
 		t.Fatalf("expected mirrored url, got %v", rejectRP["url"])
+	}
+	cdnRP := rp["cdnRule"].(map[string]any)
+	if cdnRP["proxy"] != "ProxySelect" {
+		t.Fatalf("expected non-GitHub rule-provider proxy=ProxySelect, got %v", cdnRP["proxy"])
+	}
+	if cdnRP["interval"] != defaultMinProviderInterval {
+		t.Fatalf("expected non-GitHub rule-provider interval=%d, got %v", defaultMinProviderInterval, cdnRP["interval"])
 	}
 	mirroredRP := rp["mirrored"].(map[string]any)
 	if strings.Count(mirroredRP["url"].(string), "https://mirror.example.invalid/") != 1 {
 		t.Fatalf("mirror prefix was applied twice: %v", mirroredRP["url"])
 	}
 
-	// Verify DNS sanitization.
+	// Verify DNS sanitization: private/CGNAT system DNS filtered out, public DNS retained.
 	dnsMap := doc["dns"].(map[string]any)
 	bootstrap := toStringSlice(dnsMap["default-nameserver"])
 	for _, s := range bootstrap {
-		if s == "system" || strings.HasPrefix(s, "dhcp://") || s == "invalid-host" {
-			t.Fatalf("unexpected dirty bootstrap DNS entry: %s", s)
+		if s == "system" || strings.HasPrefix(s, "dhcp://") || s == "invalid-host" || s == "192.168.31.1" || s == "100.64.0.1" {
+			t.Fatalf("unexpected dirty/private bootstrap DNS entry: %s", s)
 		}
 	}
-	if !containsAll(bootstrap, "114.114.114.114", "223.5.5.5", "119.29.29.29", "192.168.31.1") {
+	if !containsAll(bootstrap, "114.114.114.114", "223.5.5.5", "119.29.29.29", "211.136.192.6") {
 		t.Fatalf("missing expected bootstrap DNS servers in %v", bootstrap)
 	}
 	if dnsMap["enhanced-mode"] != "fake-ip" || dnsMap["cache-algorithm"] != "arc" {
 		t.Fatalf("unexpected dns override fields: %#v", dnsMap)
 	}
 
-	// Verify rule order: prepend -> private CIDR DIRECT -> existing -> GEOIP,CN,DIRECT -> MATCH.
+	// Verify rule order and GEOSITE stripping when AllowGeoSite=false.
 	rules := toStringSlice(doc["rules"])
 	if len(rules) < 10 {
 		t.Fatalf("expected merged rules, got %v", rules)
+	}
+	if indexOf(rules, "GEOSITE,cn,DIRECT") >= 0 {
+		t.Fatalf("expected GEOSITE rule stripped when AllowGeoSite=false, got %v", rules)
 	}
 	if rules[0] != "DOMAIN-SUFFIX,internal.corp,DIRECT" {
 		t.Fatalf("expected prepend rule first, got %v", rules[0])
@@ -214,6 +248,20 @@ rules:
 	matchIdx := indexOf(rules, "MATCH,ProxySelect")
 	if geoIdx < 0 || matchIdx < 0 || geoIdx > matchIdx {
 		t.Fatalf("expected GEOIP,CN,DIRECT before MATCH, got %v", rules)
+	}
+
+	// Verify AllowGeoSite=true preserves GEOSITE rules when a local geosite.dat is available.
+	opts.AllowGeoSite = true
+	patchedWithGeoSite, err := PatchConfigBytes([]byte(baseYAML), opts)
+	if err != nil {
+		t.Fatalf("PatchConfigBytes with AllowGeoSite failed: %v", err)
+	}
+	var docWithGeo map[string]any
+	if err := yaml.Unmarshal(patchedWithGeoSite, &docWithGeo); err != nil {
+		t.Fatalf("unmarshal patchedWithGeoSite: %v", err)
+	}
+	if indexOf(toStringSlice(docWithGeo["rules"]), "GEOSITE,cn,DIRECT") < 0 {
+		t.Fatalf("expected GEOSITE rule preserved when AllowGeoSite=true")
 	}
 }
 

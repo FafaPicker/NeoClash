@@ -4,6 +4,7 @@ import com.neoclash.core.LogRingBuffer
 import com.neoclash.core.MihomoApiClient
 import com.neoclash.data.BackupManager
 import com.neoclash.data.PerAppMode
+import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProfileYamlPreviewParser
 import com.neoclash.data.ProxyMode
 import com.neoclash.data.ProxySnapshotStore
@@ -51,16 +52,31 @@ class Phase3And4Test {
             ruleProviderMirror = "https://mirror.example.invalid/"
         )
 
-        val fullJson = BackupManager.exportToJson(profiles, settings, redactUrls = false, exportedAtEpochMs = 12345L)
+        val fullJson = BackupManager.exportToJson(
+            profiles = profiles,
+            settings = settings,
+            redactUrls = false,
+            exportedAtEpochMs = 12345L,
+            rawYamlLoader = { id -> if (id == "p2") "proxies:\n  - name: LocalNode\n    type: socks5\n" else null }
+        )
         val fullDoc = BackupManager.parseBackupJson(fullJson)
         assertFalse(fullDoc.redacted)
-        assertEquals(1, fullDoc.profiles.size)
-        assertEquals("https://sub.example.invalid/token123", fullDoc.profiles.first().url)
+        assertEquals(2, fullDoc.profiles.size)
+        assertEquals("https://sub.example.invalid/token123", fullDoc.profiles[0].url)
+        assertEquals("LocalYaml", fullDoc.profiles[1].name)
+        assertTrue(fullDoc.profiles[1].yamlContent.contains("LocalNode"))
         assertEquals(TunStack.GVISOR, fullDoc.settings.tunStack)
         assertEquals(setOf("com.example.bank"), fullDoc.settings.perAppPackages)
 
-        val redactedJson = BackupManager.exportToJson(profiles, settings, redactUrls = true, exportedAtEpochMs = 12345L)
+        val redactedJson = BackupManager.exportToJson(
+            profiles = profiles,
+            settings = settings,
+            redactUrls = true,
+            exportedAtEpochMs = 12345L,
+            rawYamlLoader = { "proxies:\n  - name: SecretLocalNode\n" }
+        )
         assertFalse(redactedJson.contains("sub.example.invalid"))
+        assertFalse(redactedJson.contains("SecretLocalNode"))
         val redactedDoc = BackupManager.parseBackupJson(redactedJson)
         assertTrue(redactedDoc.redacted)
         assertTrue(redactedDoc.profiles.isEmpty())
@@ -206,6 +222,29 @@ class Phase3And4Test {
 
         ring.clear()
         assertTrue(ring.snapshot().isEmpty())
+
+        ring.appendBatch((1..520).map { "info" to "batch-$it" })
+        val batched = ring.snapshot()
+        assertEquals(500, batched.size)
+        assertEquals("batch-21", batched.first().payload)
+        assertEquals("batch-520", batched.last().payload)
+    }
+
+    @Test
+    fun validateClashYaml_rejectsHtmlAndNonClashAndAcceptsValidConfig() {
+        val valid = """
+            proxies:
+              - name: TestNode
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+        """.trimIndent()
+        ProfileRepository.validateClashYaml(valid)
+
+        assertTrue(runCatching { ProfileRepository.validateClashYaml("   ") }.isFailure)
+        assertTrue(runCatching { ProfileRepository.validateClashYaml("<!DOCTYPE html><html>error</html>") }.isFailure)
+        assertTrue(runCatching { ProfileRepository.validateClashYaml("<html>502 Bad Gateway</html>") }.isFailure)
+        assertTrue(runCatching { ProfileRepository.validateClashYaml("message: expired subscription") }.isFailure)
     }
 
     @Test

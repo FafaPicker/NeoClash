@@ -30,6 +30,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -62,7 +63,9 @@ import com.neoclash.data.TunStack
 import com.neoclash.data.UserSettings
 import com.neoclash.service.NeoVpnService
 import com.neoclash.ui.common.SubscriptionUserInfoView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +81,8 @@ fun ProfilesScreen(
     val profiles by app.profileRepository.profiles.collectAsStateWithLifecycle()
 
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var busyMessage by remember { mutableStateOf<String?>(null) }
+    val isBusy = busyMessage != null
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var vpnNotifVisible by remember { mutableStateOf(isVpnNotificationVisible(context)) }
     var showAddUrlDialog by remember { mutableStateOf(false) }
@@ -131,15 +136,22 @@ fun ProfilesScreen(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
+            busyMessage = "正在导出备份..."
             runCatching {
-                val jsonText = BackupManager.exportToJson(
-                    profiles = profiles,
-                    settings = settings,
-                    redactUrls = pendingExportRedacted
-                )
+                val jsonText = withContext(Dispatchers.IO) {
+                    BackupManager.exportToJson(
+                        profiles = profiles,
+                        settings = settings,
+                        redactUrls = pendingExportRedacted,
+                        rawYamlLoader = { id ->
+                            app.profileRepository.getYamlFile(id).takeIf { it.exists() }?.readText()
+                        }
+                    )
+                }
                 BackupManager.writeToUri(context, uri, jsonText)
                 statusBanner = if (pendingExportRedacted) "已导出脱敏配置备份" else "已导出完整配置备份"
             }.onFailure { statusBanner = "导出失败: ${it.message}" }
+            busyMessage = null
         }
     }
 
@@ -148,6 +160,7 @@ fun ProfilesScreen(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
+            busyMessage = "正在导入备份并恢复订阅..."
             runCatching {
                 val raw = BackupManager.readFromUri(context, uri)
                 val summary = BackupManager.importBackup(
@@ -163,12 +176,13 @@ fun ProfilesScreen(
                 statusBanner = buildString {
                     append("配置已恢复")
                     if (!summary.redacted) {
-                        append("（导入订阅 ${summary.importedProfiles} 个")
+                        append("（导入配置 ${summary.importedProfiles} 个")
                         if (summary.failedProfiles > 0) append("，失败 ${summary.failedProfiles} 个")
                         append("）")
                     }
                 }
             }.onFailure { statusBanner = "导入失败: ${it.message}" }
+            busyMessage = null
         }
     }
 
@@ -185,6 +199,18 @@ fun ProfilesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        busyMessage?.let { msg ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
+
         statusBanner?.let { msg ->
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -251,36 +277,53 @@ fun ProfilesScreen(
                                     )
                                 }
                                 if (profile.url.isNotBlank()) {
-                                    TextButton(onClick = {
-                                        scope.launch {
-                                            runCatching {
-                                                app.profileRepository.fetchAndSaveProfile(
-                                                    name = profile.name,
-                                                    url = profile.url,
-                                                    existingId = profile.id,
-                                                    useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                                                    mixedPort = coreStatus.mixedPort
-                                                )
-                                                if (isActive && coreStatus.state == VpnState.ACTIVE) {
-                                                    reloadIfActive()
-                                                } else {
-                                                    app.proxySnapshotStore.clearProfileCache(profile.id)
-                                                }
-                                                statusBanner = "已更新「${profile.name}」"
-                                            }.onFailure { statusBanner = it.message }
+                                    TextButton(
+                                        enabled = !isBusy,
+                                        onClick = {
+                                            scope.launch {
+                                                busyMessage = "正在更新「${profile.name}」..."
+                                                runCatching {
+                                                    app.profileRepository.fetchAndSaveProfile(
+                                                        name = profile.name,
+                                                        url = profile.url,
+                                                        existingId = profile.id,
+                                                        useLocalProxy = coreStatus.state == VpnState.ACTIVE,
+                                                        mixedPort = coreStatus.mixedPort
+                                                    )
+                                                    if (isActive && coreStatus.state == VpnState.ACTIVE) {
+                                                        reloadIfActive()
+                                                    } else {
+                                                        app.proxySnapshotStore.clearProfileCache(profile.id)
+                                                    }
+                                                    statusBanner = "已更新「${profile.name}」"
+                                                }.onFailure { statusBanner = it.message }
+                                                busyMessage = null
+                                            }
                                         }
-                                    }) { Text("更新") }
+                                    ) { Text("更新") }
                                 }
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        app.profileRepository.deleteProfile(profile.id)
-                                        app.proxySnapshotStore.clearProfileCache(profile.id)
-                                        if (settings.activeProfileId == profile.id) {
-                                            app.preferences.setActiveProfileId(null)
+                                TextButton(
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            val remaining = profiles.filterNot { it.id == profile.id }
+                                            app.profileRepository.deleteProfile(profile.id)
+                                            app.proxySnapshotStore.clearProfileCache(profile.id)
+                                            if (isActive) {
+                                                val fallbackId = remaining.firstOrNull()?.id
+                                                app.preferences.setActiveProfileId(fallbackId)
+                                                if (coreStatus.state == VpnState.ACTIVE) {
+                                                    if (fallbackId == null) {
+                                                        app.coreController.requestStop()
+                                                    } else {
+                                                        NeoVpnService.reload(context)
+                                                    }
+                                                }
+                                            }
+                                            statusBanner = "已删除「${profile.name}」"
                                         }
-                                        statusBanner = "已删除「${profile.name}」"
                                     }
-                                }) { Text("删除") }
+                                ) { Text("删除") }
                             }
                             profile.userInfo?.let { info ->
                                 SubscriptionUserInfoView(
@@ -294,8 +337,8 @@ fun ProfilesScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { showAddUrlDialog = true }) { Text("添加 URL 订阅") }
-                    OutlinedButton(onClick = { showImportYamlDialog = true }) { Text("导入 YAML") }
+                    Button(enabled = !isBusy, onClick = { showAddUrlDialog = true }) { Text("添加 URL 订阅") }
+                    OutlinedButton(enabled = !isBusy, onClick = { showImportYamlDialog = true }) { Text("导入 YAML") }
                 }
 
                 SettingSwitchRow(
@@ -432,10 +475,12 @@ fun ProfilesScreen(
                 ) {
                     OutlinedButton(
                         modifier = Modifier.weight(1f),
+                        enabled = !isBusy,
                         onClick = { showExportDialog = true }
                     ) { Text("导出备份", maxLines = 1) }
                     Button(
                         modifier = Modifier.weight(1f),
+                        enabled = !isBusy,
                         onClick = {
                             importBackupLauncher.launch(arrayOf("application/json", "*/*"))
                         }
@@ -535,6 +580,7 @@ fun ProfilesScreen(
             onConfirm = { name, url ->
                 showAddUrlDialog = false
                 scope.launch {
+                    busyMessage = "正在拉取订阅配置..."
                     runCatching {
                         val saved = app.profileRepository.fetchAndSaveProfile(
                             name = name,
@@ -546,6 +592,7 @@ fun ProfilesScreen(
                         reloadIfActive()
                         statusBanner = "已添加并激活「${saved.name}」"
                     }.onFailure { statusBanner = it.message }
+                    busyMessage = null
                 }
             }
         )
@@ -626,7 +673,7 @@ fun ProfilesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "脱敏导出仅保留覆写规则、TUN 参数与分应用名单，不含订阅 URL 凭证；完整导出包含订阅链接，请注意妥善保管。",
+                        "脱敏导出仅保留覆写规则、TUN 参数与分应用名单，不含订阅 URL 与本地 YAML；完整导出同时包含订阅链接与本地 YAML 内容，请注意妥善保管。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -637,7 +684,7 @@ fun ProfilesScreen(
                             pendingExportRedacted = true
                             exportBackupLauncher.launch("neoclash-backup-redacted.json")
                         }
-                    ) { Text("脱敏导出（不含订阅 URL）") }
+                    ) { Text("脱敏导出（不含订阅凭证）") }
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
@@ -645,7 +692,7 @@ fun ProfilesScreen(
                             pendingExportRedacted = false
                             exportBackupLauncher.launch("neoclash-backup-full.json")
                         }
-                    ) { Text("完整导出（含订阅 URL）") }
+                    ) { Text("完整导出（含订阅 URL 与本地 YAML）") }
                 }
             },
             confirmButton = {},

@@ -24,7 +24,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,22 +41,27 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.neoclash.NeoClashApp
 import com.neoclash.core.ConnectionItem
 import com.neoclash.core.ConnectionsSnapshot
-import com.neoclash.core.LogEntry
-import com.neoclash.core.LogRingBuffer
 import com.neoclash.core.MihomoApiClient
 import com.neoclash.core.VpnState
+import com.neoclash.ui.MainSessionViewModel
 import com.neoclash.ui.common.formatBytes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MonitorScreen(
     app: NeoClashApp,
+    sessionVm: MainSessionViewModel,
     modifier: Modifier = Modifier
 ) {
     val coreStatus by app.coreController.status.collectAsStateWithLifecycle()
-    var subTab by remember { mutableIntStateOf(0) }
+    val subTab = sessionVm.monitorSubTab
 
     Column(modifier = modifier.fillMaxSize()) {
         val tabs = listOf("活跃连接", "实时日志")
@@ -69,7 +73,7 @@ fun MonitorScreen(
             tabs.forEachIndexed { idx, label ->
                 SegmentedButton(
                     selected = subTab == idx,
-                    onClick = { subTab = idx },
+                    onClick = { sessionVm.monitorSubTab = idx },
                     shape = SegmentedButtonDefaults.itemShape(idx, tabs.size)
                 ) {
                     Text(label)
@@ -94,7 +98,7 @@ fun MonitorScreen(
         if (subTab == 0) {
             ConnectionsSubPage(app = app, controllerPort = coreStatus.controllerPort)
         } else {
-            LogsSubPage(app = app, controllerPort = coreStatus.controllerPort)
+            LogsSubPage(app = app, sessionVm = sessionVm, controllerPort = coreStatus.controllerPort)
         }
     }
 }
@@ -113,10 +117,10 @@ private fun ConnectionsSubPage(
     LaunchedEffect(lifecycleOwner, controllerPort) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             app.apiClient.connectionsFlow(intervalMs = 1000)
+                .mapNotNull(MihomoApiClient::parseConnectionsSnapshot)
+                .flowOn(Dispatchers.Default)
                 .catch { }
-                .collect { raw ->
-                    MihomoApiClient.parseConnectionsSnapshot(raw)?.let { snapshot = it }
-                }
+                .collect { snapshot = it }
         }
     }
 
@@ -243,26 +247,46 @@ private fun ConnectionCard(
 @Composable
 private fun LogsSubPage(
     app: NeoClashApp,
+    sessionVm: MainSessionViewModel,
     controllerPort: Int
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val ringBuffer = remember { LogRingBuffer(maxSize = 500) }
+    val ringBuffer = sessionVm.logRingBuffer
+    val level = sessionVm.logLevel
+    val entries = sessionVm.logEntries
 
-    var level by remember { mutableStateOf("info") }
     var search by remember { mutableStateOf("") }
     var paused by remember { mutableStateOf(false) }
-    var entries by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
 
     LaunchedEffect(lifecycleOwner, controllerPort, level, paused) {
         if (paused) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            app.apiClient.logsFlow(level = level)
-                .catch { }
-                .collect { raw ->
-                    val parsed = MihomoApiClient.parseLogLine(raw) ?: return@collect
-                    ringBuffer.append(parsed.first, parsed.second)
-                    entries = ringBuffer.snapshot()
+            // Decode off the main thread and batch bursts into ~150ms windows to preserve 120Hz scrolling.
+            val pending = Channel<Pair<String, String>>(Channel.UNLIMITED)
+            val producer = launch {
+                app.apiClient.logsFlow(level = level)
+                    .mapNotNull(MihomoApiClient::parseLogLine)
+                    .flowOn(Dispatchers.Default)
+                    .catch { }
+                    .collect { pending.trySend(it) }
+            }
+            val batch = ArrayList<Pair<String, String>>(64)
+            try {
+                for (first in pending) {
+                    batch.clear()
+                    batch.add(first)
+                    while (true) {
+                        val next = pending.tryReceive().getOrNull() ?: break
+                        batch.add(next)
+                    }
+                    ringBuffer.appendBatch(batch)
+                    sessionVm.logEntries = ringBuffer.snapshot()
+                    delay(150L)
                 }
+            } finally {
+                producer.cancel()
+                pending.close()
+            }
         }
     }
 
@@ -284,7 +308,7 @@ private fun LogsSubPage(
             levels.forEachIndexed { idx, candidate ->
                 SegmentedButton(
                     selected = level == candidate,
-                    onClick = { level = candidate },
+                    onClick = { sessionVm.logLevel = candidate },
                     shape = SegmentedButtonDefaults.itemShape(idx, levels.size)
                 ) {
                     Text(candidate.uppercase(), maxLines = 1)
@@ -311,7 +335,7 @@ private fun LogsSubPage(
             }
             TextButton(onClick = {
                 ringBuffer.clear()
-                entries = emptyList()
+                sessionVm.logEntries = emptyList()
             }) { Text("清空") }
         }
 

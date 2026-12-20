@@ -6,6 +6,8 @@ import com.neoclash.data.SubscriptionUserInfo
 import com.neoclash.data.TunStack
 import com.neoclash.data.UserSettings
 import com.neoclash.service.AutomationReceiver
+import com.neoclash.service.PhysicalNetworkTracker
+import java.net.InetAddress
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -114,5 +116,45 @@ class Phase2CoreTest {
 
         val perAppChange = base.copy(perAppPackages = setOf("com.example.bank", "com.example.pay"))
         assertNotEquals(base.toKernelTunParams(), perAppChange.toKernelTunParams())
+    }
+
+    @Test
+    fun physicalNetworkTracker_filtersNonPublicDnsAndResetsAcrossNullGap() {
+        val addrs = listOf(
+            InetAddress.getByName("192.168.31.1"),
+            InetAddress.getByName("10.0.0.1"),
+            InetAddress.getByName("100.64.0.1"),
+            InetAddress.getByName("198.18.0.2"),
+            InetAddress.getByName("127.0.0.1"),
+            InetAddress.getByName("fe80::1"),
+            InetAddress.getByName("fd00::1"),
+            InetAddress.getByName("223.5.5.5"),
+            InetAddress.getByName("211.136.192.6"),
+            InetAddress.getByName("223.5.5.5")
+        )
+        assertEquals(
+            listOf("223.5.5.5", "211.136.192.6"),
+            PhysicalNetworkTracker.extractPublicIpDns(addrs)
+        )
+
+        val evaluator = PhysicalNetworkTracker.PrimaryNetworkChangeEvaluator<String>()
+        val first = evaluator.evaluate("wifi", listOf("223.5.5.5"), privateDnsActive = false, allowResetOnSwitch = false)
+        assertTrue(first.shouldNotify)
+        assertFalse(first.shouldResetConnections)
+
+        // Duplicate RSSI/bandwidth callback with identical state must not emit redundant Binder IPC.
+        val dup = evaluator.evaluate("wifi", listOf("223.5.5.5"), privateDnsActive = false, allowResetOnSwitch = true)
+        assertFalse(dup.shouldNotify)
+        assertFalse(dup.shouldResetConnections)
+
+        // Wi-Fi drops leaving a transient null gap before 5G comes up.
+        val gap = evaluator.evaluate(null, emptyList(), privateDnsActive = false, allowResetOnSwitch = true)
+        assertTrue(gap.shouldNotify)
+        assertFalse(gap.shouldResetConnections)
+
+        // 5G arriving after null gap must still trigger connection reset relative to last active Wi-Fi.
+        val cellular = evaluator.evaluate("cell-5g", listOf("211.136.192.6"), privateDnsActive = false, allowResetOnSwitch = true)
+        assertTrue(cellular.shouldNotify)
+        assertTrue(cellular.shouldResetConnections)
     }
 }

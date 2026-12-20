@@ -24,12 +24,33 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.neoclash.NeoClashApp
 import com.neoclash.R
+import com.neoclash.core.LogEntry
+import com.neoclash.core.LogRingBuffer
+import com.neoclash.core.ProxiesSnapshot
 import com.neoclash.ui.home.HomeScreen
 import com.neoclash.ui.monitor.MonitorScreen
 import com.neoclash.ui.profiles.ProfilesScreen
 import com.neoclash.ui.proxies.ProxiesScreen
+
+/**
+ * Activity-scoped session state preserved across bottom-tab switches without retaining
+ * UI caches in RAM once MainActivity is closed.
+ */
+class MainSessionViewModel : ViewModel() {
+    var proxiesSnapshot by mutableStateOf(ProxiesSnapshot(emptyList(), emptyMap()))
+    var proxiesLoadedKey by mutableStateOf<String?>(null)
+    var selectedProxyGroupIndex by mutableStateOf(0)
+    var hasPendingOfflineSelection by mutableStateOf(false)
+
+    var monitorSubTab by mutableStateOf(0)
+    var logLevel by mutableStateOf("info")
+    val logRingBuffer = LogRingBuffer(maxSize = 500)
+    var logEntries by mutableStateOf<List<LogEntry>>(emptyList())
+}
 
 private enum class NeoTab(val label: String, @DrawableRes val iconRes: Int) {
     HOME("主页", R.drawable.ic_nav_home),
@@ -60,7 +81,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NeoClashMainScaffold(app: NeoClashApp) {
+private fun NeoClashMainScaffold(
+    app: NeoClashApp,
+    sessionVm: MainSessionViewModel = viewModel()
+) {
     var currentTab by rememberSaveable { mutableStateOf(NeoTab.HOME) }
 
     Scaffold(
@@ -92,9 +116,17 @@ private fun NeoClashMainScaffold(app: NeoClashApp) {
                 onNavigateToProfiles = { currentTab = NeoTab.PROFILES },
                 modifier = contentModifier
             )
-            NeoTab.PROXIES -> ProxiesScreen(app = app, modifier = contentModifier)
+            NeoTab.PROXIES -> ProxiesScreen(
+                app = app,
+                sessionVm = sessionVm,
+                modifier = contentModifier
+            )
             NeoTab.PROFILES -> ProfilesScreen(app = app, modifier = contentModifier)
-            NeoTab.MONITOR -> MonitorScreen(app = app, modifier = contentModifier)
+            NeoTab.MONITOR -> MonitorScreen(
+                app = app,
+                sessionVm = sessionVm,
+                modifier = contentModifier
+            )
         }
     }
 }

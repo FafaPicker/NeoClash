@@ -6,17 +6,10 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -102,6 +95,16 @@ class LogRingBuffer(private val maxSize: Int = 500) {
     }
 
     @Synchronized
+    fun appendBatch(items: List<Pair<String, String>>) {
+        for ((level, payload) in items) {
+            if (entries.size >= maxSize) {
+                entries.removeFirst()
+            }
+            entries.addLast(LogEntry(id = nextId++, level = level, payload = payload))
+        }
+    }
+
+    @Synchronized
     fun clear() {
         entries.clear()
     }
@@ -112,11 +115,12 @@ class LogRingBuffer(private val maxSize: Int = 500) {
 
 class MihomoApiClient(
     private val portProvider: () -> Int,
-    private val secret: String
+    private val secret: String,
+    baseHttpClient: OkHttpClient? = null
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client = OkHttpClient.Builder()
+    private val client = (baseHttpClient?.newBuilder() ?: OkHttpClient.Builder())
         .proxy(Proxy.NO_PROXY)
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
@@ -151,7 +155,7 @@ class MihomoApiClient(
 
     suspend fun selectProxy(groupName: String, nodeName: String) = withContext(Dispatchers.IO) {
         val port = requireActivePort()
-        val payload = """{"name":${jsonCodec.encodeToString(kotlinx.serialization.json.JsonPrimitive(nodeName))}}"""
+        val payload = """{"name":${jsonCodec.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(nodeName))}}"""
         val url = baseUrlBuilder(port)
             .addPathSegment("proxies")
             .addPathSegment(groupName)
@@ -279,53 +283,99 @@ class MihomoApiClient(
 
     companion object {
         const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
-        private val jsonCodec = Json { ignoreUnknownKeys = true }
+        @OptIn(ExperimentalSerializationApi::class)
+        private val jsonCodec = Json {
+            ignoreUnknownKeys = true
+            coerceInputValues = true
+            explicitNulls = false
+        }
         private val groupTypes = setOf("Selector", "URLTest", "Fallback", "LoadBalance")
+
+        // Lean DTOs skip unused mihomo fields during streaming decode instead of building full JSON DOM trees.
+        @Serializable
+        private data class ProxyHistoryDto(val delay: Int = 0)
+
+        @Serializable
+        private data class ProxyEntryDto(
+            val type: String = "",
+            val now: String = "",
+            val all: List<String> = emptyList(),
+            val hidden: Boolean = false,
+            val history: List<ProxyHistoryDto> = emptyList()
+        )
+
+        @Serializable
+        private data class ProxiesResponseDto(val proxies: Map<String, ProxyEntryDto> = emptyMap())
+
+        @Serializable
+        private data class TrafficDto(
+            val up: Long = 0L,
+            val down: Long = 0L,
+            val upTotal: Long = 0L,
+            val downTotal: Long = 0L
+        )
+
+        @Serializable
+        private data class ConnectionMetaDto(
+            val network: String = "",
+            val type: String = "",
+            val host: String = "",
+            val sniffHost: String = "",
+            val destinationIP: String = "",
+            val destinationPort: String = ""
+        )
+
+        @Serializable
+        private data class ConnectionEntryDto(
+            val id: String = "",
+            val metadata: ConnectionMetaDto? = null,
+            val upload: Long = 0L,
+            val download: Long = 0L,
+            val start: String = "",
+            val chains: List<String> = emptyList(),
+            val rule: String = "",
+            val rulePayload: String = ""
+        )
+
+        @Serializable
+        private data class ConnectionsResponseDto(
+            val uploadTotal: Long = 0L,
+            val downloadTotal: Long = 0L,
+            val connections: List<ConnectionEntryDto>? = null
+        )
+
+        @Serializable
+        private data class LogLineDto(
+            val type: String = "info",
+            val payload: String = ""
+        )
 
         fun parseProxiesSnapshot(rawJson: String, includeGlobal: Boolean = false): ProxiesSnapshot {
             if (rawJson.isBlank()) return ProxiesSnapshot(emptyList(), emptyMap())
-            val root = jsonCodec.parseToJsonElement(rawJson).jsonObject
-            val proxiesObj = root["proxies"] as? JsonObject
-                ?: return ProxiesSnapshot(emptyList(), emptyMap())
+            val proxiesMap = jsonCodec.decodeFromString<ProxiesResponseDto>(rawJson).proxies
+            if (proxiesMap.isEmpty()) return ProxiesSnapshot(emptyList(), emptyMap())
 
-            val globalOrder = (proxiesObj["GLOBAL"] as? JsonObject)
-                ?.get("all")
-                ?.takeIf { it !is JsonNull }
-                ?.jsonArray
-                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            val globalOrder = proxiesMap["GLOBAL"]
+                ?.all
                 ?.withIndex()
                 ?.associate { it.value to it.index }
                 ?: emptyMap()
 
-            val nodesByName = LinkedHashMap<String, ProxyNodeInfo>(proxiesObj.size)
+            val nodesByName = LinkedHashMap<String, ProxyNodeInfo>(proxiesMap.size)
             val groups = ArrayList<ProxyGroupInfo>()
 
-            for ((name, element) in proxiesObj) {
-                val obj = element as? JsonObject ?: continue
-                val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val latestDelay = obj["history"]
-                    ?.takeIf { it !is JsonNull }
-                    ?.jsonArray
-                    ?.lastOrNull()
-                    ?.let { (it as? JsonObject)?.get("delay")?.jsonPrimitive?.intOrNull }
-                    ?: 0
+            for ((name, dto) in proxiesMap) {
+                val latestDelay = dto.history.lastOrNull()?.delay ?: 0
+                nodesByName[name] = ProxyNodeInfo(name = name, type = dto.type, delayMs = latestDelay)
 
-                nodesByName[name] = ProxyNodeInfo(name = name, type = type, delayMs = latestDelay)
-
-                val allMembers = obj["all"]
-                    ?.takeIf { it !is JsonNull }
-                    ?.jsonArray
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?: emptyList()
-                val hidden = obj["hidden"]?.jsonPrimitive?.booleanOrNull == true
-                if (type in groupTypes && !hidden && allMembers.isNotEmpty()) {
+                if (dto.type in groupTypes && !dto.hidden && dto.all.isNotEmpty()) {
                     if (name == "GLOBAL" && !includeGlobal) continue
                     groups += ProxyGroupInfo(
                         name = name,
-                        type = type,
-                        now = obj["now"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        all = allMembers,
-                        isSelectable = type == "Selector"
+                        type = dto.type,
+                        now = dto.now,
+                        all = dto.all,
+                        isSelectable = dto.type == "Selector"
                     )
                 }
             }
@@ -339,10 +389,12 @@ class MihomoApiClient(
 
         fun parseDelayMap(rawJson: String): Map<String, Int> {
             if (rawJson.isBlank()) return emptyMap()
-            val obj = jsonCodec.parseToJsonElement(rawJson) as? JsonObject ?: return emptyMap()
-            val result = LinkedHashMap<String, Int>(obj.size)
-            for ((k, v) in obj) {
-                val delay = v.jsonPrimitive.intOrNull ?: continue
+            val rawMap = runCatching {
+                jsonCodec.decodeFromString<Map<String, Int>>(rawJson)
+            }.getOrDefault(emptyMap())
+            if (rawMap.isEmpty()) return emptyMap()
+            val result = LinkedHashMap<String, Int>(rawMap.size)
+            for ((k, delay) in rawMap) {
                 if (delay > 0) result[k] = delay
             }
             return result
@@ -351,12 +403,12 @@ class MihomoApiClient(
         fun parseTrafficSample(rawJson: String): TrafficSample? {
             if (rawJson.isBlank()) return null
             return runCatching {
-                val obj = jsonCodec.parseToJsonElement(rawJson).jsonObject
+                val dto = jsonCodec.decodeFromString<TrafficDto>(rawJson)
                 TrafficSample(
-                    upBps = obj["up"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    downBps = obj["down"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    upTotalBytes = obj["upTotal"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    downTotalBytes = obj["downTotal"]?.jsonPrimitive?.longOrNull ?: 0L
+                    upBps = dto.up,
+                    downBps = dto.down,
+                    upTotalBytes = dto.upTotal,
+                    downTotalBytes = dto.downTotal
                 )
             }.getOrNull()
         }
@@ -364,41 +416,31 @@ class MihomoApiClient(
         fun parseConnectionsSnapshot(rawJson: String): ConnectionsSnapshot? {
             if (rawJson.isBlank()) return null
             return runCatching {
-                val obj = jsonCodec.parseToJsonElement(rawJson).jsonObject
-                val connsArray = obj["connections"]?.takeIf { it !is JsonNull }?.jsonArray
-                val items = connsArray?.mapNotNull { elem ->
-                    val item = elem as? JsonObject ?: return@mapNotNull null
-                    val id = item["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val meta = item["metadata"] as? JsonObject
-                    val host = meta?.get("host")?.jsonPrimitive?.contentOrNull.orEmpty()
-                        .ifBlank { meta?.get("sniffHost")?.jsonPrimitive?.contentOrNull.orEmpty() }
-                        .ifBlank { meta?.get("destinationIP")?.jsonPrimitive?.contentOrNull.orEmpty() }
-                    val port = meta?.get("destinationPort")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val network = meta?.get("network")?.jsonPrimitive?.contentOrNull.orEmpty().uppercase()
-                    val inboundType = meta?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val chains = item["chains"]
-                        ?.takeIf { it !is JsonNull }
-                        ?.jsonArray
-                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                        ?: emptyList()
+                val dto = jsonCodec.decodeFromString<ConnectionsResponseDto>(rawJson)
+                val items = dto.connections?.mapNotNull { entry ->
+                    if (entry.id.isEmpty()) return@mapNotNull null
+                    val meta = entry.metadata
+                    val host = meta?.host.orEmpty()
+                        .ifBlank { meta?.sniffHost.orEmpty() }
+                        .ifBlank { meta?.destinationIP.orEmpty() }
                     ConnectionItem(
-                        id = id,
+                        id = entry.id,
                         host = host.ifBlank { "(unknown)" },
-                        destinationPort = port,
-                        network = network,
-                        inboundType = inboundType,
-                        rule = item["rule"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        rulePayload = item["rulePayload"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        chainText = chains.reversed().joinToString(" → "),
-                        uploadBytes = item["upload"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        downloadBytes = item["download"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        startIso = item["start"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        destinationPort = meta?.destinationPort.orEmpty(),
+                        network = meta?.network.orEmpty().uppercase(),
+                        inboundType = meta?.type.orEmpty(),
+                        rule = entry.rule,
+                        rulePayload = entry.rulePayload,
+                        chainText = entry.chains.asReversed().joinToString(" → "),
+                        uploadBytes = entry.upload,
+                        downloadBytes = entry.download,
+                        startIso = entry.start
                     )
                 } ?: emptyList()
 
                 ConnectionsSnapshot(
-                    uploadTotal = obj["uploadTotal"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    downloadTotal = obj["downloadTotal"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    uploadTotal = dto.uploadTotal,
+                    downloadTotal = dto.downloadTotal,
                     connections = items
                 )
             }.getOrNull()
@@ -407,10 +449,8 @@ class MihomoApiClient(
         fun parseLogLine(rawJson: String): Pair<String, String>? {
             if (rawJson.isBlank()) return null
             return runCatching {
-                val obj = jsonCodec.parseToJsonElement(rawJson).jsonObject
-                val level = obj["type"]?.jsonPrimitive?.contentOrNull ?: "info"
-                val payload = obj["payload"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (payload.isBlank()) null else (level to payload)
+                val dto = jsonCodec.decodeFromString<LogLineDto>(rawJson)
+                if (dto.payload.isBlank()) null else (dto.type to dto.payload)
             }.getOrNull()
         }
     }

@@ -19,7 +19,10 @@ import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-class ProfileRepository(private val context: Context) {
+class ProfileRepository(
+    private val context: Context,
+    baseHttpClient: OkHttpClient? = null
+) {
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -29,7 +32,7 @@ class ProfileRepository(private val context: Context) {
     private val indexFile = File(profilesDir, "index.json")
     private val ioMutex = Mutex()
 
-    private val directClient = OkHttpClient.Builder()
+    private val directClient = (baseHttpClient?.newBuilder() ?: OkHttpClient.Builder())
         .proxy(Proxy.NO_PROXY)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -58,6 +61,7 @@ class ProfileRepository(private val context: Context) {
         }
 
         val (body, userInfo) = downloadWithFallback(trimmedUrl, useLocalProxy, mixedPort)
+        validateClashYaml(body)
         val id = existingId ?: UUID.randomUUID().toString()
         val profile = SubscriptionProfile(
             id = id,
@@ -81,7 +85,7 @@ class ProfileRepository(private val context: Context) {
 
     suspend fun importRawYaml(name: String, yamlContent: String): SubscriptionProfile =
         withContext(Dispatchers.IO) {
-            require(yamlContent.isNotBlank()) { "YAML 内容不能为空" }
+            validateClashYaml(yamlContent)
             val id = UUID.randomUUID().toString()
             val profile = SubscriptionProfile(
                 id = id,
@@ -182,6 +186,27 @@ class ProfileRepository(private val context: Context) {
         if (!tmp.renameTo(target)) {
             target.writeText(content)
             tmp.delete()
+        }
+    }
+
+    companion object {
+        private val validTopLevelKeys = listOf("proxies:", "proxy-providers:", "proxy-groups:", "rules:")
+
+        // Reject HTTP 200 HTML/captive-portal error bodies before overwriting a working local profile.
+        fun validateClashYaml(raw: String) {
+            val trimmed = raw.trimStart('\uFEFF').trim()
+            require(trimmed.isNotEmpty()) { "订阅内容为空" }
+            val headLower = trimmed.take(64).lowercase()
+            require(!headLower.startsWith("<!doctype") && !headLower.startsWith("<html")) {
+                "响应内容是网页而非 Clash YAML 配置"
+            }
+            val hasClashSection = trimmed.lineSequence().any { line ->
+                val t = line.trimStart()
+                !t.startsWith("#") && validTopLevelKeys.any { key -> t.startsWith(key) }
+            }
+            require(hasClashSection) {
+                "订阅内容缺少 Clash 配置段（proxies / proxy-groups / rules）"
+            }
         }
     }
 }

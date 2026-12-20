@@ -18,3 +18,6 @@ app/build/
 # Compiled Go AAR artifact (reproducible via core/scripts/build_aar.ps1)
 app/libs/*.aar
 app/libs/*.jar
+
+# Local real-device benchmark & profiling records
+BENCHMARK.md

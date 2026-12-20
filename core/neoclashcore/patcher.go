@@ -13,19 +13,25 @@ import (
 )
 
 const (
-	defaultMixedPort         = 7890
-	defaultTunStack          = "gvisor"
-	defaultTunMTU            = 1500
-	defaultMinTestInterval   = 1800
-	defaultTunInet4Address   = "198.18.0.1/30"
-	defaultTunInet6Address   = "fdfe:dcba:9876::1/126"
-	defaultFakeIPRange       = "198.18.0.1/16"
-	primaryDomesticDNS       = "223.5.5.5"
-	secondaryDomesticDNS     = "119.29.29.29"
-	primaryDomesticDoH       = "https://dns.alidns.com/dns-query"
-	secondaryDomesticDoH     = "https://doh.pub/dns-query"
-	primaryForeignDoH        = "https://cloudflare-dns.com/dns-query"
-	secondaryForeignDoH      = "https://dns.google/dns-query"
+	defaultMixedPort           = 7890
+	defaultTunStack            = "gvisor"
+	defaultTunMTU              = 1500
+	defaultMinTestInterval     = 1800
+	defaultMinProviderInterval = 86400
+	defaultTunInet4Address     = "198.18.0.1/30"
+	defaultTunInet6Address     = "fdfe:dcba:9876::1/126"
+	defaultFakeIPRange         = "198.18.0.1/16"
+	primaryDomesticDNS         = "223.5.5.5"
+	secondaryDomesticDNS       = "119.29.29.29"
+	primaryDomesticDoH         = "https://dns.alidns.com/dns-query"
+	secondaryDomesticDoH       = "https://doh.pub/dns-query"
+	primaryForeignDoH          = "https://cloudflare-dns.com/dns-query"
+	secondaryForeignDoH        = "https://dns.google/dns-query"
+)
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 )
 
 // OverrideOptions mirrors Kotlin DataStore structured overrides serialized as JSON.
@@ -44,6 +50,7 @@ type OverrideOptions struct {
 	MinTestIntervalSec   int      `json:"min_test_interval_sec"`
 	RuleProviderMirror   string   `json:"rule_provider_mirror"`
 	UnifiedDelay         bool     `json:"unified_delay"`
+	AllowGeoSite         bool     `json:"allow_geosite,omitempty"`
 }
 
 func (o OverrideOptions) normalized() OverrideOptions {
@@ -175,7 +182,9 @@ func enforceCoreRuntime(doc *yaml.Node, opts OverrideOptions) {
 
 	profileNode := ensureMapping(root, "profile")
 	setMapBool(profileNode, "store-selected", true)
-	setMapBool(profileNode, "store-fake-ip", true)
+	// Node switching via PUT /proxies leaves the in-memory Fake-IP pool intact; disabling
+	// persistence avoids bbolt flash writes on every newly resolved domain during daily browsing.
+	setMapBool(profileNode, "store-fake-ip", false)
 
 	tunNode := ensureMapping(root, "tun")
 	setMapBool(tunNode, "enable", true)
@@ -226,6 +235,14 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 			if provider.Kind != yaml.MappingNode {
 				continue
 			}
+			if strings.EqualFold(getMapScalar(provider, "type"), "http") {
+				clampMinInterval(provider, defaultMinProviderInterval)
+				rawURL := getMapScalar(provider, "url")
+				if isGitHubURL(rawURL) && opts.RuleProviderMirror != "" && !strings.HasPrefix(rawURL, opts.RuleProviderMirror) {
+					setMapStr(provider, "url", opts.RuleProviderMirror+rawURL)
+				}
+				// Do not inject proxy=primaryGroup into proxy-providers to avoid cyclic group references.
+			}
 			hc := getMapValue(provider, "health-check")
 			if hc == nil || hc.Kind != yaml.MappingNode {
 				continue
@@ -247,14 +264,12 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 			if !strings.EqualFold(getMapScalar(provider, "type"), "http") {
 				continue
 			}
+			clampMinInterval(provider, defaultMinProviderInterval)
 			rawURL := getMapScalar(provider, "url")
-			if !isGitHubURL(rawURL) {
-				continue
-			}
-			if opts.RuleProviderMirror != "" && !strings.HasPrefix(rawURL, opts.RuleProviderMirror) {
+			if isGitHubURL(rawURL) && opts.RuleProviderMirror != "" && !strings.HasPrefix(rawURL, opts.RuleProviderMirror) {
 				setMapStr(provider, "url", opts.RuleProviderMirror+rawURL)
 			}
-			// App UID is excluded from TUN, so Go fetches rule-providers DIRECT unless bound to a proxy group.
+			// App UID is excluded from TUN, so Go fetches every remote rule-provider DIRECT unless bound to a proxy group.
 			if getMapScalar(provider, "proxy") == "" && primaryGroup != "" {
 				setMapStr(provider, "proxy", primaryGroup)
 			}
@@ -265,7 +280,8 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 func applyDnsOverride(doc *yaml.Node, opts OverrideOptions) {
 	root := rootMap(doc)
 	dnsNode := ensureMapping(root, "dns")
-	validSystemDNS := filterValidIPs(opts.SystemDnsServers)
+	// Only append public system DNS IPs so LAN gateway addresses captured on Wi-Fi never stall on 5G.
+	validSystemDNS := filterPublicIPs(opts.SystemDnsServers)
 
 	existingBootstrap := getMapSeqStr(dnsNode, "default-nameserver")
 	cleanBootstrap := filterValidIPs(existingBootstrap)
@@ -347,6 +363,9 @@ func applyCustomRules(doc *yaml.Node, opts OverrideOptions) {
 	merged := make([]string, 0, len(prefix)+len(existing)+1)
 	seen := make(map[string]struct{}, len(prefix)+len(existing)+1)
 	for _, r := range prefix {
+		if shouldStripGeoSite(r, opts.AllowGeoSite) {
+			continue
+		}
 		if _, ok := seen[r]; !ok {
 			seen[r] = struct{}{}
 			merged = append(merged, r)
@@ -364,7 +383,7 @@ func applyCustomRules(doc *yaml.Node, opts OverrideOptions) {
 	geoInserted := false
 	for _, r := range existing {
 		trimmed := strings.TrimSpace(r)
-		if trimmed == "" {
+		if trimmed == "" || shouldStripGeoSite(trimmed, opts.AllowGeoSite) {
 			continue
 		}
 		if opts.CustomDomesticDirect && !hasGeoIPCN && !geoInserted && strings.HasPrefix(strings.ToUpper(trimmed), "MATCH,") {
@@ -412,6 +431,14 @@ func isGitHubURL(rawURL string) bool {
 	return host == "github.com" || host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com"
 }
 
+// Strip GEOSITE rules when no local geosite.dat exists to prevent mihomo from blocking startup on a GitHub download over 5G.
+func shouldStripGeoSite(rule string, allowGeoSite bool) bool {
+	if allowGeoSite {
+		return false
+	}
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(rule)), "GEOSITE,")
+}
+
 func filterValidIPs(items []string) []string {
 	var out []string
 	seen := make(map[string]struct{}, len(items))
@@ -425,6 +452,38 @@ func filterValidIPs(items []string) []string {
 			continue
 		}
 		canonical := addr.Unmap().String()
+		if _, ok := seen[canonical]; !ok {
+			seen[canonical] = struct{}{}
+			out = append(out, canonical)
+		}
+	}
+	return out
+}
+
+func filterPublicIPs(items []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		candidate := strings.TrimSpace(item)
+		if candidate == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(candidate)
+		if err != nil {
+			continue
+		}
+		unmapped := addr.Unmap()
+		if unmapped.IsPrivate() ||
+			unmapped.IsLoopback() ||
+			unmapped.IsLinkLocalUnicast() ||
+			unmapped.IsLinkLocalMulticast() ||
+			unmapped.IsMulticast() ||
+			unmapped.IsUnspecified() ||
+			cgnatPrefix.Contains(unmapped) ||
+			benchmarkPrefix.Contains(unmapped) {
+			continue
+		}
+		canonical := unmapped.String()
 		if _, ok := seen[canonical]; !ok {
 			seen[canonical] = struct{}{}
 			out = append(out, canonical)

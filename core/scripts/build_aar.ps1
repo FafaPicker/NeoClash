@@ -22,9 +22,12 @@ $env:ANDROID_NDK_HOME = $NdkDir
 $env:JAVA_HOME = $JavaHome
 $env:PATH = "$JavaHome\bin;$GoBin;$env:PATH"
 
+$CpuCount = [Environment]::ProcessorCount
+$env:GOMAXPROCS = "$CpuCount"
 $env:CGO_ENABLED = "1"
 # Android 15/16 devices with 16KB page kernels require 0x4000 ELF LOAD alignment.
 $env:CGO_LDFLAGS = "-O2 -s -w -Wl,-z,max-page-size=16384"
+Write-Host "Building neoclash-core.aar using GOMAXPROCS=$CpuCount" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
