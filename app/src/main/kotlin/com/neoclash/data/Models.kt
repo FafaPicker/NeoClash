@@ -91,6 +91,7 @@ data class SubscriptionProfile(
 data class OverrideConfig(
     @SerialName("controller_port") val controllerPort: Int = 0,
     @SerialName("controller_secret") val controllerSecret: String = "",
+    @SerialName("proxy_secret") val proxySecret: String = "",
     @SerialName("mixed_port") val mixedPort: Int = 7890,
     @SerialName("mode") val mode: String = ProxyMode.RULE.wireValue,
     @SerialName("tun_stack") val tunStack: String = TunStack.GVISOR.wireValue,
@@ -102,7 +103,8 @@ data class OverrideConfig(
     @SerialName("prepend_rules") val prependRules: List<String> = emptyList(),
     @SerialName("min_test_interval_sec") val minTestIntervalSec: Int = 1800,
     @SerialName("rule_provider_mirror") val ruleProviderMirror: String = "",
-    @SerialName("unified_delay") val unifiedDelay: Boolean = true
+    @SerialName("unified_delay") val unifiedDelay: Boolean = true,
+    @SerialName("allow_insecure_tls") val allowInsecureTls: Boolean = false
 )
 
 // Fields baked into Android VpnService.Builder.establish(); only changes here require rebuilding masterPfd.
@@ -132,7 +134,8 @@ data class UserSettings(
     val externalBroadcastToken: String = "",
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
-    val unifiedDelay: Boolean = true
+    val unifiedDelay: Boolean = true,
+    val enforceTlsVerify: Boolean = true
 ) {
     fun toKernelTunParams(): KernelTunParams = KernelTunParams(
         mtu = tunMtu,
@@ -146,10 +149,12 @@ data class UserSettings(
         controllerPort: Int,
         controllerSecret: String,
         systemDnsServers: List<String>,
-        mixedPort: Int = 7890
+        mixedPort: Int = 0,
+        proxySecret: String = ""
     ): OverrideConfig = OverrideConfig(
         controllerPort = controllerPort,
         controllerSecret = controllerSecret,
+        proxySecret = proxySecret,
         mixedPort = mixedPort,
         mode = proxyMode.wireValue,
         tunStack = tunStack.wireValue,
@@ -161,6 +166,7 @@ data class UserSettings(
         prependRules = prependRules,
         minTestIntervalSec = 1800,
         ruleProviderMirror = ruleProviderMirror,
-        unifiedDelay = unifiedDelay
+        unifiedDelay = unifiedDelay,
+        allowInsecureTls = !enforceTlsVerify
     )
 }

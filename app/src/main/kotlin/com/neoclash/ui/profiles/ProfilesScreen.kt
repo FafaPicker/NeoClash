@@ -3,11 +3,13 @@ package com.neoclash.ui.profiles
 import android.Manifest
 import android.app.NotificationManager
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -28,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -52,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,6 +63,7 @@ import com.neoclash.NeoClashApp
 import com.neoclash.core.VpnState
 import com.neoclash.data.BackupManager
 import com.neoclash.data.PerAppMode
+import com.neoclash.data.ProfileRepository
 import com.neoclash.data.TunStack
 import com.neoclash.data.UserSettings
 import com.neoclash.service.NeoVpnService
@@ -91,7 +96,12 @@ fun ProfilesScreen(
     var showTunDialog by remember { mutableStateOf(false) }
     var showPerAppDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showExportPasswordDialog by remember { mutableStateOf(false) }
     var pendingExportRedacted by remember { mutableStateOf(true) }
+    var pendingExportRedactPackages by remember { mutableStateOf(true) }
+    var pendingExportPassphrase by remember { mutableStateOf("") }
+    var pendingEncryptedImportJson by remember { mutableStateOf<String?>(null) }
+    var showBroadcastToken by remember { mutableStateOf(false) }
 
     val batteryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -134,6 +144,8 @@ fun ProfilesScreen(
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
+        val exportPass = pendingExportPassphrase
+        pendingExportPassphrase = ""
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             busyMessage = "正在导出备份..."
@@ -143,16 +155,45 @@ fun ProfilesScreen(
                         profiles = profiles,
                         settings = settings,
                         redactUrls = pendingExportRedacted,
+                        redactPackages = if (pendingExportRedacted) pendingExportRedactPackages else false,
+                        passphrase = if (pendingExportRedacted) null else exportPass,
                         rawYamlLoader = { id ->
                             app.profileRepository.getYamlFile(id).takeIf { it.exists() }?.readText()
                         }
                     )
                 }
                 BackupManager.writeToUri(context, uri, jsonText)
-                statusBanner = if (pendingExportRedacted) "已导出脱敏配置备份" else "已导出完整配置备份"
+                statusBanner = if (pendingExportRedacted) "已导出脱敏配置备份" else "已导出 AES-256-GCM 加密完整备份"
             }.onFailure { statusBanner = "导出失败: ${it.message}" }
             busyMessage = null
         }
+    }
+
+    suspend fun performBackupImport(raw: String, passphrase: String? = null) {
+        busyMessage = "正在导入备份并恢复订阅..."
+        runCatching {
+            val summary = BackupManager.importBackup(
+                rawJson = raw,
+                preferences = app.preferences,
+                profileRepository = app.profileRepository,
+                useLocalProxy = coreStatus.state == VpnState.ACTIVE,
+                mixedPort = coreStatus.mixedPort,
+                proxySecret = app.coreController.proxySecret,
+                passphrase = passphrase
+            )
+            if (coreStatus.state == VpnState.ACTIVE) {
+                NeoVpnService.reload(context)
+            }
+            statusBanner = buildString {
+                append("配置已恢复")
+                if (!summary.redacted) {
+                    append("（导入配置 ${summary.importedProfiles} 个")
+                    if (summary.failedProfiles > 0) append("，失败 ${summary.failedProfiles} 个")
+                    append("）")
+                }
+            }
+        }.onFailure { statusBanner = "导入失败: ${it.message}" }
+        busyMessage = null
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -160,29 +201,14 @@ fun ProfilesScreen(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            busyMessage = "正在导入备份并恢复订阅..."
             runCatching {
                 val raw = BackupManager.readFromUri(context, uri)
-                val summary = BackupManager.importBackup(
-                    rawJson = raw,
-                    preferences = app.preferences,
-                    profileRepository = app.profileRepository,
-                    useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                    mixedPort = coreStatus.mixedPort
-                )
-                if (coreStatus.state == VpnState.ACTIVE) {
-                    NeoVpnService.reload(context)
-                }
-                statusBanner = buildString {
-                    append("配置已恢复")
-                    if (!summary.redacted) {
-                        append("（导入配置 ${summary.importedProfiles} 个")
-                        if (summary.failedProfiles > 0) append("，失败 ${summary.failedProfiles} 个")
-                        append("）")
-                    }
+                if (BackupManager.parseAndCheckEncrypted(raw)) {
+                    pendingEncryptedImportJson = raw
+                } else {
+                    performBackupImport(raw)
                 }
             }.onFailure { statusBanner = "导入失败: ${it.message}" }
-            busyMessage = null
         }
     }
 
@@ -269,7 +295,7 @@ fun ProfilesScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(profile.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                     Text(
-                                        if (profile.url.isNotBlank()) profile.url else "本地 YAML 导入",
+                                        ProfileRepository.maskSubscriptionUrl(profile.url),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -288,7 +314,8 @@ fun ProfilesScreen(
                                                         url = profile.url,
                                                         existingId = profile.id,
                                                         useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                                                        mixedPort = coreStatus.mixedPort
+                                                        mixedPort = coreStatus.mixedPort,
+                                                        proxySecret = app.coreController.proxySecret
                                                     )
                                                     if (isActive && coreStatus.state == VpnState.ACTIVE) {
                                                         reloadIfActive()
@@ -392,6 +419,16 @@ fun ProfilesScreen(
                     onCheckedChange = { enabled ->
                         scope.launch {
                             app.preferences.setUnifiedDelay(enabled)
+                            reloadIfActive()
+                        }
+                    }
+                )
+                SettingSwitchRow(
+                    title = "强制节点 TLS 证书校验（防中间人劫持）",
+                    checked = settings.enforceTlsVerify,
+                    onCheckedChange = { enabled ->
+                        scope.launch {
+                            app.preferences.setEnforceTlsVerify(enabled)
                             reloadIfActive()
                         }
                     }
@@ -551,21 +588,34 @@ fun ProfilesScreen(
                 )
                 if (settings.externalBroadcastEnabled && settings.externalBroadcastToken.isNotBlank()) {
                     Text(
-                        "Token: ${settings.externalBroadcastToken}",
+                        if (showBroadcastToken) "Token: ${settings.externalBroadcastToken}" else "Token: ••••••••••••••••",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    Text(
+                        "安全提示：Tasker/ADB 发送广播必须指定显式组件 -n com.neoclash/.service.AutomationReceiver，切勿发送隐式广播以防同机应用截获 Token。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { showBroadcastToken = !showBroadcastToken }) {
+                            Text(if (showBroadcastToken) "隐藏" else "显示")
+                        }
                         OutlinedButton(onClick = {
                             val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm.setPrimaryClip(ClipData.newPlainText("NeoClash Token", settings.externalBroadcastToken))
-                            statusBanner = "已复制 Token"
+                            val clip = ClipData.newPlainText("NeoClash Token", settings.externalBroadcastToken).apply {
+                                description.extras = PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                            }
+                            cm.setPrimaryClip(clip)
+                            statusBanner = "已复制 Token（已标记敏感内容）"
                         }) { Text("复制 Token") }
                         OutlinedButton(onClick = {
                             scope.launch {
                                 app.preferences.regenerateBroadcastToken()
                                 statusBanner = "已重置广播 Token"
                             }
-                        }) { Text("重置 Token") }
+                        }) { Text("重置") }
                     }
                 }
             }
@@ -586,7 +636,8 @@ fun ProfilesScreen(
                             name = name,
                             url = url,
                             useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                            mixedPort = coreStatus.mixedPort
+                            mixedPort = coreStatus.mixedPort,
+                            proxySecret = app.coreController.proxySecret
                         )
                         app.preferences.setActiveProfileId(saved.id)
                         reloadIfActive()
@@ -673,10 +724,25 @@ fun ProfilesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "脱敏导出仅保留覆写规则、TUN 参数与分应用名单，不含订阅 URL 与本地 YAML；完整导出同时包含订阅链接与本地 YAML 内容，请注意妥善保管。",
+                        "脱敏导出不含订阅 URL 与本地 YAML；完整导出将采用 PBKDF2 + AES-256-GCM 口令加密保存全部配置与订阅凭证。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { pendingExportRedactPackages = !pendingExportRedactPackages },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = pendingExportRedactPackages,
+                            onCheckedChange = { pendingExportRedactPackages = it }
+                        )
+                        Text(
+                            "脱敏导出同时抹除分应用包名（防画像暴露）",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
@@ -689,10 +755,9 @@ fun ProfilesScreen(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             showExportDialog = false
-                            pendingExportRedacted = false
-                            exportBackupLauncher.launch("neoclash-backup-full.json")
+                            showExportPasswordDialog = true
                         }
-                    ) { Text("完整导出（含订阅 URL 与本地 YAML）") }
+                    ) { Text("加密完整导出（含 URL 与本地 YAML）") }
                 }
             },
             confirmButton = {},
@@ -701,6 +766,79 @@ fun ProfilesScreen(
             }
         )
     }
+
+    if (showExportPasswordDialog) {
+        PassphraseDialog(
+            title = "设置备份加密口令",
+            description = "将使用 PBKDF2 + AES-256-GCM 加密完整备份。请牢记此口令（至少 6 位），遗失后无法恢复。",
+            confirmLabel = "选择保存位置",
+            requireMinLength = true,
+            onDismiss = { showExportPasswordDialog = false },
+            onConfirm = { pass ->
+                showExportPasswordDialog = false
+                pendingExportRedacted = false
+                pendingExportPassphrase = pass
+                exportBackupLauncher.launch("neoclash-backup-encrypted.json")
+            }
+        )
+    }
+
+    pendingEncryptedImportJson?.let { rawEncrypted ->
+        PassphraseDialog(
+            title = "输入备份解密口令",
+            description = "检测到此备份已加密，请输入导出时设置的口令以解密恢复。",
+            confirmLabel = "解密并导入",
+            requireMinLength = false,
+            onDismiss = { pendingEncryptedImportJson = null },
+            onConfirm = { pass ->
+                pendingEncryptedImportJson = null
+                scope.launch { performBackupImport(rawEncrypted, passphrase = pass) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PassphraseDialog(
+    title: String,
+    description: String,
+    confirmLabel: String,
+    requireMinLength: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var passphrase by remember { mutableStateOf("") }
+    val isValid = if (requireMinLength) passphrase.length >= 6 else passphrase.isNotEmpty()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    label = { Text("口令") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = isValid, onClick = { onConfirm(passphrase) }) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable
@@ -742,7 +880,7 @@ private fun AddUrlProfileDialog(
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
-                    label = { Text("订阅链接 (http/https)") },
+                    label = { Text("订阅链接 (仅支持 https://)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

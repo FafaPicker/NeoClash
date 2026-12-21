@@ -56,32 +56,56 @@ class Phase3And4Test {
             profiles = profiles,
             settings = settings,
             redactUrls = false,
+            passphrase = "strong-test-passphrase",
             exportedAtEpochMs = 12345L,
             rawYamlLoader = { id -> if (id == "p2") "proxies:\n  - name: LocalNode\n    type: socks5\n" else null }
         )
+        assertFalse(fullJson.contains("sub.example.invalid"))
+        assertFalse(fullJson.contains("LocalNode"))
+        assertTrue(BackupManager.parseAndCheckEncrypted(fullJson))
         val fullDoc = BackupManager.parseBackupJson(fullJson)
         assertFalse(fullDoc.redacted)
-        assertEquals(2, fullDoc.profiles.size)
-        assertEquals("https://sub.example.invalid/token123", fullDoc.profiles[0].url)
-        assertEquals("LocalYaml", fullDoc.profiles[1].name)
-        assertTrue(fullDoc.profiles[1].yamlContent.contains("LocalNode"))
-        assertEquals(TunStack.GVISOR, fullDoc.settings.tunStack)
-        assertEquals(setOf("com.example.bank"), fullDoc.settings.perAppPackages)
+        assertTrue(fullDoc.encrypted)
+        assertTrue(fullDoc.profiles.isEmpty())
+        assertTrue(runCatching { BackupManager.resolveDocumentPayload(fullDoc, "wrong-pass") }.isFailure)
+        val (decryptedProfiles, decryptedSettings) = BackupManager.resolveDocumentPayload(fullDoc, "strong-test-passphrase")
+        assertEquals(2, decryptedProfiles.size)
+        assertEquals("https://sub.example.invalid/token123", decryptedProfiles[0].url)
+        assertEquals("LocalYaml", decryptedProfiles[1].name)
+        assertTrue(decryptedProfiles[1].yamlContent.contains("LocalNode"))
+        assertEquals(TunStack.GVISOR, decryptedSettings.tunStack)
+        assertEquals(setOf("com.example.bank"), decryptedSettings.perAppPackages)
+
+        assertTrue(runCatching {
+            BackupManager.exportToJson(profiles, settings, redactUrls = false, passphrase = "123")
+        }.isFailure)
 
         val redactedJson = BackupManager.exportToJson(
             profiles = profiles,
             settings = settings,
             redactUrls = true,
+            redactPackages = true,
             exportedAtEpochMs = 12345L,
             rawYamlLoader = { "proxies:\n  - name: SecretLocalNode\n" }
         )
         assertFalse(redactedJson.contains("sub.example.invalid"))
         assertFalse(redactedJson.contains("SecretLocalNode"))
+        assertFalse(redactedJson.contains("com.example.bank"))
         val redactedDoc = BackupManager.parseBackupJson(redactedJson)
         assertTrue(redactedDoc.redacted)
+        assertFalse(redactedDoc.encrypted)
         assertTrue(redactedDoc.profiles.isEmpty())
         assertEquals(listOf("DOMAIN-SUFFIX,corp.local,DIRECT"), redactedDoc.settings.prependRules)
-        assertEquals(PerAppMode.BLACKLIST, redactedDoc.settings.perAppMode)
+        assertEquals(PerAppMode.OFF, redactedDoc.settings.perAppMode)
+        assertTrue(redactedDoc.settings.perAppPackages.isEmpty())
+    }
+
+    @Test
+    fun profileRepository_enforcesHttpsAndMasksTokens() {
+        ProfileRepository.requireHttpsUrl("https://sub.example.invalid/s/abc")
+        assertTrue(runCatching { ProfileRepository.requireHttpsUrl("http://sub.example.invalid/s/abc") }.isFailure)
+        assertEquals("https://sub.example.invalid/•••", ProfileRepository.maskSubscriptionUrl("https://sub.example.invalid/s/secret?k=1"))
+        assertEquals("本地 YAML 导入", ProfileRepository.maskSubscriptionUrl(""))
     }
 
     @Test

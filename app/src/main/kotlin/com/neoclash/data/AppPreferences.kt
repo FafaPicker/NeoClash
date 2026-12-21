@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.neoclash.service.AutomationReceiver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -38,6 +39,7 @@ class AppPreferences(private val context: Context) {
         val BOOT_AUTO_RESUME = booleanPreferencesKey("boot_auto_resume")
         val RULE_PROVIDER_MIRROR = stringPreferencesKey("rule_provider_mirror")
         val UNIFIED_DELAY = booleanPreferencesKey("unified_delay")
+        val ENFORCE_TLS_VERIFY = booleanPreferencesKey("enforce_tls_verify")
     }
 
     val settingsFlow: Flow<UserSettings> = context.appDataStore.data.map { prefs ->
@@ -64,7 +66,8 @@ class AppPreferences(private val context: Context) {
             externalBroadcastToken = prefs[Keys.EXTERNAL_BROADCAST_TOKEN].orEmpty(),
             bootAutoResume = prefs[Keys.BOOT_AUTO_RESUME] ?: false,
             ruleProviderMirror = prefs[Keys.RULE_PROVIDER_MIRROR].orEmpty(),
-            unifiedDelay = prefs[Keys.UNIFIED_DELAY] ?: true
+            unifiedDelay = prefs[Keys.UNIFIED_DELAY] ?: true,
+            enforceTlsVerify = prefs[Keys.ENFORCE_TLS_VERIFY] ?: true
         )
     }
 
@@ -92,6 +95,7 @@ class AppPreferences(private val context: Context) {
                 existing
             }
         }
+        AutomationReceiver.isBroadcastGateOpen = enabled
         return token
     }
 
@@ -158,6 +162,10 @@ class AppPreferences(private val context: Context) {
         context.appDataStore.edit { it[Keys.UNIFIED_DELAY] = enabled }
     }
 
+    suspend fun setEnforceTlsVerify(enabled: Boolean) {
+        context.appDataStore.edit { it[Keys.ENFORCE_TLS_VERIFY] = enabled }
+    }
+
     // Restores portable routing/TUN/per-app preferences without overwriting device-local broadcast tokens.
     suspend fun importSettingsSnapshot(snapshot: BackupSettingsPayload) {
         val cleanedRules = snapshot.prependRules
@@ -181,6 +189,7 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.BOOT_AUTO_RESUME] = snapshot.bootAutoResume
             prefs[Keys.RULE_PROVIDER_MIRROR] = snapshot.ruleProviderMirror.trim()
             prefs[Keys.UNIFIED_DELAY] = snapshot.unifiedDelay
+            prefs[Keys.ENFORCE_TLS_VERIFY] = snapshot.enforceTlsVerify
         }
     }
 

@@ -22,6 +22,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.SecureRandom
 
 enum class VpnState {
@@ -34,7 +36,7 @@ enum class VpnState {
 data class CoreStatus(
     val state: VpnState = VpnState.STOPPED,
     val controllerPort: Int = 0,
-    val mixedPort: Int = 7890,
+    val mixedPort: Int = 0,
     val activeProfileId: String? = null,
     val activeProfileName: String? = null,
     val connectedSinceEpochMs: Long? = null,
@@ -51,8 +53,9 @@ class CoreController(
     private val mutex = Mutex()
     private val json = Json { encodeDefaults = true }
 
-    // Ephemeral 256-bit secret kept solely in process RAM to block localhost port hijacking by other apps.
+    // Ephemeral 256-bit secrets kept solely in process RAM to block localhost hijacking and port fingerprinting.
     val controllerSecret: String = generateSecretHex()
+    val proxySecret: String = generateSecretHex()
 
     private val _status = MutableStateFlow(CoreStatus())
     val status: StateFlow<CoreStatus> = _status.asStateFlow()
@@ -65,6 +68,7 @@ class CoreController(
 
     private var masterTunPfd: ParcelFileDescriptor? = null
     private var activeKernelParams: KernelTunParams? = null
+    private var activeMixedPort: Int = 0
     private var systemDnsSnapshot: List<String> = emptyList()
     private var onServiceStopRequested: (() -> Unit)? = null
     private var onCoreActivated: (suspend (String) -> Unit)? = null
@@ -105,7 +109,8 @@ class CoreController(
                 val baseYaml = profileRepository.getYamlFile(profile.id)
                 require(baseYaml.exists() && baseYaml.length() > 0) { "订阅配置文件不存在或为空" }
 
-                val overrideJson = buildOverrideJson(settings, reuseActivePort = false)
+                val nextMixedPort = allocateLoopbackPort()
+                val overrideJson = buildOverrideJson(settings, reuseActivePort = false, mixedPort = nextMixedPort)
                 Neoclashcore.buildConfig(
                     baseYaml.absolutePath,
                     runtimeYamlFile.absolutePath,
@@ -120,13 +125,14 @@ class CoreController(
                 ).toInt()
 
                 masterTunPfd = newMasterPfd
+                activeMixedPort = nextMixedPort
                 activeKernelParams = settings.toKernelTunParams()
                 onActivated(settings)
 
                 _status.value = CoreStatus(
                     state = VpnState.ACTIVE,
                     controllerPort = boundPort,
-                    mixedPort = 7890,
+                    mixedPort = nextMixedPort,
                     activeProfileId = profile.id,
                     activeProfileName = profile.name,
                     connectedSinceEpochMs = System.currentTimeMillis(),
@@ -135,15 +141,18 @@ class CoreController(
                 )
                 profile.id
             } catch (t: Throwable) {
-                Log.e("NeoClash", "Core startInService failed", t)
+                val safeMsg = sanitizeLogMessage(t.message ?: t.javaClass.simpleName)
+                Log.e("NeoClash", "Core startInService failed: $safeMsg")
                 runCatching { newMasterPfd?.close() }
                 runCatching { Neoclashcore.suspendCore() }
+                runCatching { runtimeYamlFile.delete() }
                 masterTunPfd = null
+                activeMixedPort = 0
                 activeKernelParams = null
                 onFailureCleanup()
                 _status.value = CoreStatus(
                     state = VpnState.STOPPED,
-                    lastError = t.message ?: t.javaClass.simpleName
+                    lastError = safeMsg
                 )
                 null
             }
@@ -171,7 +180,8 @@ class CoreController(
                 val baseYaml = profileRepository.getYamlFile(profile.id)
                 require(baseYaml.exists()) { "订阅文件不存在" }
 
-                val overrideJson = buildOverrideJson(settings, reuseActivePort = true)
+                val targetMixedPort = if (activeMixedPort > 0) activeMixedPort else allocateLoopbackPort()
+                val overrideJson = buildOverrideJson(settings, reuseActivePort = true, mixedPort = targetMixedPort)
                 Neoclashcore.buildConfig(
                     baseYaml.absolutePath,
                     runtimeYamlFile.absolutePath,
@@ -208,9 +218,11 @@ class CoreController(
                     ).toInt()
                 }
 
+                activeMixedPort = targetMixedPort
                 _status.update {
                     it.copy(
                         controllerPort = boundPort,
+                        mixedPort = targetMixedPort,
                         activeProfileId = profile.id,
                         activeProfileName = profile.name,
                         lastError = null
@@ -218,8 +230,9 @@ class CoreController(
                 }
                 profile.id
             } catch (t: Throwable) {
-                Log.e("NeoClash", "Core reload failed", t)
-                _status.update { it.copy(lastError = "热重载失败: ${t.message}") }
+                val safeMsg = sanitizeLogMessage(t.message ?: t.javaClass.simpleName)
+                Log.e("NeoClash", "Core reload failed: $safeMsg")
+                _status.update { it.copy(lastError = "热重载失败: $safeMsg") }
                 null
             }
         }
@@ -243,7 +256,9 @@ class CoreController(
 
             runCatching { Neoclashcore.suspendCore() }
             runCatching { masterTunPfd?.close() }
+            runCatching { runtimeYamlFile.delete() }
             masterTunPfd = null
+            activeMixedPort = 0
             activeKernelParams = null
             onServiceStopRequested?.invoke()
 
@@ -303,15 +318,20 @@ class CoreController(
                 preferences.setActiveProfileId(fallback.id)
             }
 
-    private fun buildOverrideJson(settings: UserSettings, reuseActivePort: Boolean): String {
+    private fun buildOverrideJson(settings: UserSettings, reuseActivePort: Boolean, mixedPort: Int): String {
         val port = if (reuseActivePort) _status.value.controllerPort else 0
         val cfg = settings.toOverrideConfig(
             controllerPort = port,
             controllerSecret = controllerSecret,
-            systemDnsServers = systemDnsSnapshot
+            systemDnsServers = systemDnsSnapshot,
+            mixedPort = mixedPort,
+            proxySecret = proxySecret
         )
         return json.encodeToString(cfg)
     }
+
+    private fun allocateLoopbackPort(): Int =
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
     private fun maybeBackgroundRefreshStaleProfile() {
         scope.launch {
@@ -322,7 +342,8 @@ class CoreController(
                 profileRepository.updateIfStale(
                     profileId = profile.id,
                     useLocalProxy = true,
-                    mixedPort = _status.value.mixedPort
+                    mixedPort = _status.value.mixedPort,
+                    proxySecret = proxySecret
                 )
             }.getOrDefault(false)
             if (updated) {
@@ -335,5 +356,14 @@ class CoreController(
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private val urlTokenPattern = Regex("""(https?://[^/\s"']+)[^\s"']*""")
+
+        fun sanitizeLogMessage(message: String?): String {
+            if (message.isNullOrBlank()) return ""
+            return urlTokenPattern.replace(message) { match -> "${match.groupValues[1]}/•••" }
+        }
     }
 }

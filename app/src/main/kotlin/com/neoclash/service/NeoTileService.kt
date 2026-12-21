@@ -47,6 +47,15 @@ class NeoTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        // Prevent physical bystanders from disabling VPN from the lock-screen Quick Settings shade.
+        if (isLocked) {
+            unlockAndRun { handleTileToggle() }
+        } else {
+            handleTileToggle()
+        }
+    }
+
+    private fun handleTileToggle() {
         val app = application as NeoClashApp
         val state = app.coreController.status.value.state
 

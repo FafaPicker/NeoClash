@@ -7,11 +7,20 @@ import com.neoclash.data.AppListRepository
 import com.neoclash.data.AppPreferences
 import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProxySnapshotStore
+import com.neoclash.service.AutomationReceiver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 class NeoClashApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Share one dispatcher and connection pool across loopback API calls and subscription fetches.
     private val sharedHttpClient: OkHttpClient by lazy {
@@ -52,6 +61,13 @@ class NeoClashApp : Application() {
             secret = coreController.controllerSecret,
             baseHttpClient = sharedHttpClient
         )
+        // Mirror broadcast gate into memory so disabled broadcasts drop synchronously without goAsync/IO wakeups.
+        appScope.launch {
+            preferences.settingsFlow
+                .map { it.externalBroadcastEnabled }
+                .distinctUntilChanged()
+                .collect { enabled -> AutomationReceiver.isBroadcastGateOpen = enabled }
+        }
         // Replay any offline node pre-selections immediately after mihomo becomes ACTIVE
         // and refresh the cached snapshot for future offline browsing.
         coreController.attachPostStartHook { profileId ->

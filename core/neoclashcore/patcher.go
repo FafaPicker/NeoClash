@@ -2,10 +2,13 @@ package neoclashcore
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -38,6 +41,7 @@ var (
 type OverrideOptions struct {
 	ControllerPort       int      `json:"controller_port"`
 	ControllerSecret     string   `json:"controller_secret"`
+	ProxySecret          string   `json:"proxy_secret,omitempty"`
 	MixedPort            int      `json:"mixed_port"`
 	Mode                 string   `json:"mode"`
 	TunStack             string   `json:"tun_stack"`
@@ -51,6 +55,7 @@ type OverrideOptions struct {
 	RuleProviderMirror   string   `json:"rule_provider_mirror"`
 	UnifiedDelay         bool     `json:"unified_delay"`
 	AllowGeoSite         bool     `json:"allow_geosite,omitempty"`
+	AllowInsecureTls     bool     `json:"allow_insecure_tls,omitempty"`
 }
 
 func (o OverrideOptions) normalized() OverrideOptions {
@@ -103,8 +108,8 @@ func PatchConfigBytes(baseYAML []byte, opts OverrideOptions) ([]byte, error) {
 	}
 
 	enforceCoreRuntime(root, opts)
-	enforceBatteryAndProviders(root, opts)
-	applyDnsOverride(root, opts)
+	primaryGroup := enforceBatteryAndProviders(root, opts)
+	applyDnsOverride(root, opts, primaryGroup)
 	applyCustomRules(root, opts)
 
 	var out bytes.Buffer
@@ -150,6 +155,8 @@ func enforceCoreRuntime(doc *yaml.Node, opts OverrideOptions) {
 	root := rootMap(doc)
 
 	setMapInt(root, "mixed-port", opts.MixedPort)
+	setMapBool(root, "allow-lan", false)
+	setMapStr(root, "bind-address", "127.0.0.1")
 	setMapStr(root, "mode", opts.Mode)
 	setMapBool(root, "ipv6", opts.EnableIpv6)
 	setMapBool(root, "unified-delay", opts.UnifiedDelay)
@@ -157,12 +164,32 @@ func enforceCoreRuntime(doc *yaml.Node, opts OverrideOptions) {
 	setMapStr(root, "geodata-loader", "memconservative")
 	setMapBool(root, "geo-auto-update", false)
 
-	// Strip desktop/UI controller assets and Linux-only marks that conflict with Android VpnService.
+	// Strip untrusted inbound, host-spoofing, custom-CA, desktop controller, and Linux-only keys.
+	// Secrets are intentionally omitted from disk YAML and injected in memory by ApplyTunConfig.
 	for _, key := range []string{
+		"port",
+		"socks-port",
+		"redir-port",
+		"tproxy-port",
+		"ss-config",
+		"vmess-config",
+		"authentication",
+		"skip-auth-prefixes",
+		"lan-allowed-ips",
+		"lan-disallowed-ips",
+		"listeners",
+		"tunnels",
+		"tuic-server",
+		"hosts",
+		"tls",
+		"ntp",
+		"iptables",
 		"external-controller",
 		"external-controller-tls",
 		"external-controller-unix",
 		"external-controller-pipe",
+		"external-controller-cors",
+		"external-doh-server",
 		"secret",
 		"external-ui",
 		"external-ui-url",
@@ -175,9 +202,6 @@ func enforceCoreRuntime(doc *yaml.Node, opts OverrideOptions) {
 	}
 	if opts.ControllerPort > 0 {
 		setMapStr(root, "external-controller", fmt.Sprintf("127.0.0.1:%d", opts.ControllerPort))
-	}
-	if opts.ControllerSecret != "" {
-		setMapStr(root, "secret", opts.ControllerSecret)
 	}
 
 	profileNode := ensureMapping(root, "profile")
@@ -195,19 +219,34 @@ func enforceCoreRuntime(doc *yaml.Node, opts OverrideOptions) {
 	setMapBool(tunNode, "auto-detect-interface", false)
 	setMapSeqStr(tunNode, "dns-hijack", []string{"any:53", "tcp://any:53"})
 	setMapSeqStr(tunNode, "inet4-address", []string{defaultTunInet4Address})
-	if opts.EnableIpv6 {
-		setMapSeqStr(tunNode, "inet6-address", []string{defaultTunInet6Address})
-	} else {
-		deleteMapKey(tunNode, "inet6-address")
-	}
+	// Always keep an IPv6 address on TUN so captured IPv6 packets can be fast-rejected when IPv6 is disabled.
+	setMapSeqStr(tunNode, "inet6-address", []string{defaultTunInet6Address})
 	// Never persist stale TUN descriptor integers to disk; ApplyTunConfig injects the live dup'd FD in memory.
 	deleteMapKey(tunNode, "file-descriptor")
 	deleteMapKey(tunNode, "device")
 }
 
-func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
+func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) string {
 	root := rootMap(doc)
 	primaryGroup := ""
+
+	if !opts.AllowInsecureTls {
+		if proxiesNode := getMapValue(root, "proxies"); proxiesNode != nil && proxiesNode.Kind == yaml.SequenceNode {
+			for _, p := range proxiesNode.Content {
+				if p.Kind != yaml.MappingNode {
+					continue
+				}
+				if getMapValue(p, "skip-cert-verify") != nil {
+					setMapBool(p, "skip-cert-verify", false)
+				}
+				if pluginOpts := getMapValue(p, "plugin-opts"); pluginOpts != nil && pluginOpts.Kind == yaml.MappingNode {
+					if getMapValue(pluginOpts, "skip-cert-verify") != nil {
+						setMapBool(pluginOpts, "skip-cert-verify", false)
+					}
+				}
+			}
+		}
+	}
 
 	if groupsNode := getMapValue(root, "proxy-groups"); groupsNode != nil && groupsNode.Kind == yaml.SequenceNode {
 		for _, g := range groupsNode.Content {
@@ -230,10 +269,14 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 	}
 
 	if ppNode := getMapValue(root, "proxy-providers"); ppNode != nil && ppNode.Kind == yaml.MappingNode {
-		for i := 1; i < len(ppNode.Content); i += 2 {
-			provider := ppNode.Content[i]
+		for i := 0; i+1 < len(ppNode.Content); i += 2 {
+			providerKey := ppNode.Content[i].Value
+			provider := ppNode.Content[i+1]
 			if provider.Kind != yaml.MappingNode {
 				continue
+			}
+			if getMapValue(provider, "path") != nil || strings.EqualFold(getMapScalar(provider, "type"), "http") {
+				setMapStr(provider, "path", safeProviderPath("pp", providerKey, provider))
 			}
 			if strings.EqualFold(getMapScalar(provider, "type"), "http") {
 				clampMinInterval(provider, defaultMinProviderInterval)
@@ -256,10 +299,14 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 	}
 
 	if rpNode := getMapValue(root, "rule-providers"); rpNode != nil && rpNode.Kind == yaml.MappingNode {
-		for i := 1; i < len(rpNode.Content); i += 2 {
-			provider := rpNode.Content[i]
+		for i := 0; i+1 < len(rpNode.Content); i += 2 {
+			providerKey := rpNode.Content[i].Value
+			provider := rpNode.Content[i+1]
 			if provider.Kind != yaml.MappingNode {
 				continue
+			}
+			if getMapValue(provider, "path") != nil || strings.EqualFold(getMapScalar(provider, "type"), "http") {
+				setMapStr(provider, "path", safeProviderPath("rp", providerKey, provider))
 			}
 			if !strings.EqualFold(getMapScalar(provider, "type"), "http") {
 				continue
@@ -275,12 +322,25 @@ func enforceBatteryAndProviders(doc *yaml.Node, opts OverrideOptions) {
 			}
 		}
 	}
+	return primaryGroup
 }
 
-func applyDnsOverride(doc *yaml.Node, opts OverrideOptions) {
+// Isolate provider cache files under ./providers/ with hashed names so malicious paths cannot overwrite Country.mmdb.
+func safeProviderPath(prefix, name string, provider *yaml.Node) string {
+	sum := sha256.Sum256([]byte(prefix + ":" + name))
+	ext := ".yaml"
+	if strings.EqualFold(getMapScalar(provider, "format"), "mrs") ||
+		strings.EqualFold(filepath.Ext(getMapScalar(provider, "path")), ".mrs") {
+		ext = ".mrs"
+	}
+	return fmt.Sprintf("./providers/%s_%s%s", prefix, hex.EncodeToString(sum[:6]), ext)
+}
+
+func applyDnsOverride(doc *yaml.Node, opts OverrideOptions, primaryGroup string) {
 	root := rootMap(doc)
 	dnsNode := ensureMapping(root, "dns")
-	// Only append public system DNS IPs so LAN gateway addresses captured on Wi-Fi never stall on 5G.
+	deleteMapKey(dnsNode, "listen")
+	// Only append public system DNS IPs to bootstrap default-nameserver so LAN gateway addresses never stall on 5G.
 	validSystemDNS := filterPublicIPs(opts.SystemDnsServers)
 
 	existingBootstrap := getMapSeqStr(dnsNode, "default-nameserver")
@@ -295,19 +355,38 @@ func applyDnsOverride(doc *yaml.Node, opts OverrideOptions) {
 
 	setMapBool(dnsNode, "enable", true)
 	setMapBool(dnsNode, "ipv6", opts.EnableIpv6)
+	setMapBool(dnsNode, "use-hosts", false)
+	setMapBool(dnsNode, "use-system-hosts", false)
 	setMapStr(dnsNode, "enhanced-mode", "fake-ip")
 	setMapStr(dnsNode, "fake-ip-range", defaultFakeIPRange)
 	setMapStr(dnsNode, "cache-algorithm", "arc")
 	setMapBool(dnsNode, "respect-rules", true)
 
-	domesticServers := appendUniqueStr(
-		[]string{primaryDomesticDoH, secondaryDomesticDoH},
-		validSystemDNS...,
-	)
-	setMapSeqStr(dnsNode, "nameserver", domesticServers)
-	setMapSeqStr(dnsNode, "proxy-server-nameserver", []string{primaryDomesticDoH, secondaryDomesticDoH})
-	setMapSeqStr(dnsNode, "direct-nameserver", domesticServers)
-	setMapSeqStr(dnsNode, "fallback", []string{primaryForeignDoH, secondaryForeignDoH})
+	// Drop concurrent fallback racing so unmatched foreign domains are never leaked to domestic/ISP DNS.
+	deleteMapKey(dnsNode, "fallback")
+	deleteMapKey(dnsNode, "fallback-filter")
+
+	domesticDoH := []string{primaryDomesticDoH, secondaryDomesticDoH}
+	setMapSeqStr(dnsNode, "proxy-server-nameserver", domesticDoH)
+	setMapSeqStr(dnsNode, "direct-nameserver", domesticDoH)
+
+	if opts.Mode == "direct" {
+		setMapSeqStr(dnsNode, "nameserver", domesticDoH)
+	} else {
+		proxyTag := primaryGroup
+		if opts.Mode == "global" {
+			proxyTag = "GLOBAL"
+		}
+		if proxyTag != "" || hasAnyProxy(root) {
+			setMapSeqStr(dnsNode, "nameserver", buildForeignDoHServers(proxyTag))
+		} else {
+			setMapSeqStr(dnsNode, "nameserver", domesticDoH)
+		}
+	}
+
+	policyNode := ensureMapping(dnsNode, "nameserver-policy")
+	setMapSeqStr(policyNode, "+.cn", domesticDoH)
+	setMapSeqStr(policyNode, "+.lan,+.local,localhost.ptlogin2.qq.com,+.msftconnecttest.com,+.msftncsi.com,time.*.com,time.*.gov,time.*.edu.cn,ntp.*.com,+.pool.ntp.org", domesticDoH)
 
 	fakeIPFilters := []string{
 		"*.lan",
@@ -328,11 +407,29 @@ func applyDnsOverride(doc *yaml.Node, opts OverrideOptions) {
 		"+.stun.*.*.*.*",
 	}
 	setMapSeqStr(dnsNode, "fake-ip-filter", fakeIPFilters)
+}
 
-	fallbackFilter := ensureMapping(dnsNode, "fallback-filter")
-	setMapBool(fallbackFilter, "geoip", true)
-	setMapStr(fallbackFilter, "geoip-code", "CN")
-	setMapSeqStr(fallbackFilter, "ipcidr", []string{"240.0.0.0/4", "0.0.0.0/32"})
+func buildForeignDoHServers(proxyTag string) []string {
+	raw := []string{primaryForeignDoH, secondaryForeignDoH}
+	if proxyTag == "" || strings.ContainsAny(proxyTag, "&=#") {
+		return raw
+	}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		u, err := url.Parse(s)
+		if err != nil {
+			out = append(out, s)
+			continue
+		}
+		u.Fragment = proxyTag
+		out = append(out, u.String())
+	}
+	return out
+}
+
+func hasAnyProxy(root *yaml.Node) bool {
+	p := getMapValue(root, "proxies")
+	return p != nil && p.Kind == yaml.SequenceNode && len(p.Content) > 0
 }
 
 func applyCustomRules(doc *yaml.Node, opts OverrideOptions) {
@@ -340,6 +437,10 @@ func applyCustomRules(doc *yaml.Node, opts OverrideOptions) {
 	existing := getMapSeqStr(root, "rules")
 
 	var prefix []string
+	// Fast-reject captured IPv6 packets when IPv6 routing is disabled so Happy Eyeballs falls back to IPv4 immediately.
+	if !opts.EnableIpv6 {
+		prefix = append(prefix, "IP-CIDR6,::/0,REJECT,no-resolve")
+	}
 	for _, r := range opts.PrependRules {
 		trimmed := strings.TrimSpace(r)
 		if trimmed != "" {

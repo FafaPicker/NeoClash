@@ -1,5 +1,6 @@
 package com.neoclash
 
+import com.neoclash.core.CoreController
 import com.neoclash.data.PerAppMode
 import com.neoclash.data.ProxyMode
 import com.neoclash.data.SubscriptionUserInfo
@@ -63,14 +64,16 @@ class Phase2CoreTest {
             controllerPort = 19090,
             controllerSecret = "unit-secret",
             systemDnsServers = listOf("192.168.31.1"),
-            mixedPort = 7890
+            mixedPort = 17890,
+            proxySecret = "unit-proxy-secret"
         )
         val jsonText = Json { encodeDefaults = true }.encodeToString(cfg)
         val obj = Json.parseToJsonElement(jsonText).jsonObject
 
         assertEquals("19090", obj["controller_port"]?.jsonPrimitive?.content)
         assertEquals("unit-secret", obj["controller_secret"]?.jsonPrimitive?.content)
-        assertEquals("7890", obj["mixed_port"]?.jsonPrimitive?.content)
+        assertEquals("unit-proxy-secret", obj["proxy_secret"]?.jsonPrimitive?.content)
+        assertEquals("17890", obj["mixed_port"]?.jsonPrimitive?.content)
         assertEquals("global", obj["mode"]?.jsonPrimitive?.content)
         assertEquals("gvisor", obj["tun_stack"]?.jsonPrimitive?.content)
         assertEquals("9000", obj["tun_mtu"]?.jsonPrimitive?.content)
@@ -82,6 +85,15 @@ class Phase2CoreTest {
         assertEquals("1800", obj["min_test_interval_sec"]?.jsonPrimitive?.content)
         assertEquals("https://mirror.example.invalid/", obj["rule_provider_mirror"]?.jsonPrimitive?.content)
         assertEquals("true", obj["unified_delay"]?.jsonPrimitive?.content)
+        assertEquals("false", obj["allow_insecure_tls"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun sanitizeLogMessage_masksUrlPathsAndTokens() {
+        val masked = CoreController.sanitizeLogMessage("fetch failed: https://sub.example.invalid/secret/path?token=xyz")
+        assertFalse(masked.contains("secret"))
+        assertFalse(masked.contains("xyz"))
+        assertTrue(masked.contains("https://sub.example.invalid/•••"))
     }
 
     @Test

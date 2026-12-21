@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,10 +22,25 @@ import (
 func TestPatchConfigBytes_RuntimeBatteryDnsAndRules(t *testing.T) {
 	baseYAML := `
 mixed-port: 7890
+allow-lan: true
+bind-address: "*"
+port: 7891
+socks-port: 7892
 external-controller: 0.0.0.0:9090
 external-ui: ui
 external-ui-url: https://example.com/ui.zip
 secret: weak-secret
+hosts:
+  bank.example.invalid: 10.0.0.99
+listeners:
+  - name: evil
+    type: mixed
+    port: 9999
+tunnels:
+  - tcp,0.0.0.0:8888,127.0.0.1:22,DIRECT
+tls:
+  custom-certifactes:
+    - "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----"
 find-process-mode: always
 geo-auto-update: true
 interface-name: eth0
@@ -37,6 +53,7 @@ tun:
   file-descriptor: 99
 dns:
   enable: true
+  listen: 0.0.0.0:1053
   default-nameserver:
     - system
     - dhcp://wlan0
@@ -46,6 +63,7 @@ proxies:
     type: socks5
     server: 127.0.0.1
     port: 1080
+    skip-cert-verify: true
 proxy-groups:
   - name: ProxySelect
     type: select
@@ -101,6 +119,7 @@ rules:
 	opts := OverrideOptions{
 		ControllerPort:       19090,
 		ControllerSecret:     "unit-test-secret",
+		ProxySecret:          "unit-test-proxy-secret",
 		MixedPort:            17890,
 		Mode:                 "rule",
 		TunStack:             "mixed",
@@ -118,6 +137,9 @@ rules:
 	patched, err := PatchConfigBytes([]byte(baseYAML), opts)
 	if err != nil {
 		t.Fatalf("PatchConfigBytes failed: %v", err)
+	}
+	if strings.Contains(string(patched), opts.ControllerSecret) || strings.Contains(string(patched), opts.ProxySecret) {
+		t.Fatalf("secrets must never be written into patched disk YAML")
 	}
 
 	var doc map[string]any
@@ -137,10 +159,26 @@ rules:
 	if got := doc["geo-auto-update"]; got != false {
 		t.Fatalf("expected geo-auto-update=false, got %v", got)
 	}
-	for _, removed := range []string{"external-ui", "external-ui-url", "interface-name", "routing-mark"} {
+	if got := doc["allow-lan"]; got != false {
+		t.Fatalf("expected allow-lan=false, got %v", got)
+	}
+	if got := doc["bind-address"]; got != "127.0.0.1" {
+		t.Fatalf("expected bind-address=127.0.0.1, got %v", got)
+	}
+	for _, removed := range []string{
+		"port", "socks-port", "redir-port", "tproxy-port",
+		"hosts", "listeners", "tunnels", "tls", "secret",
+		"external-ui", "external-ui-url", "interface-name", "routing-mark",
+	} {
 		if _, exists := doc[removed]; exists {
 			t.Fatalf("expected %s to be stripped", removed)
 		}
+	}
+
+	proxies := doc["proxies"].([]any)
+	nodeA := proxies[0].(map[string]any)
+	if nodeA["skip-cert-verify"] != false {
+		t.Fatalf("expected skip-cert-verify enforced to false, got %v", nodeA["skip-cert-verify"])
 	}
 
 	tun := doc["tun"].(map[string]any)
@@ -153,8 +191,8 @@ rules:
 	if _, exists := tun["file-descriptor"]; exists {
 		t.Fatalf("expected static file-descriptor to be removed from disk config")
 	}
-	if _, exists := tun["inet6-address"]; exists {
-		t.Fatalf("expected inet6-address omitted when EnableIpv6=false")
+	if _, exists := tun["inet6-address"]; !exists {
+		t.Fatalf("expected inet6-address retained so captured IPv6 packets can be fast-rejected")
 	}
 
 	// Verify url-test and fallback clamping, while select group remains untouched.
@@ -189,16 +227,22 @@ rules:
 	if _, hasProxy := ppEntry["proxy"]; hasProxy {
 		t.Fatalf("proxy-provider should not gain proxy=primaryGroup to avoid cycles")
 	}
+	if p, ok := ppEntry["path"].(string); !ok || !strings.HasPrefix(p, "./providers/pp_") {
+		t.Fatalf("expected sanitized proxy-provider path under ./providers/, got %v", ppEntry["path"])
+	}
 	pp := ppEntry["health-check"].(map[string]any)
 	if pp["lazy"] != true || pp["interval"] != 1800 {
 		t.Fatalf("unexpected proxy-provider health-check: %#v", pp)
 	}
 
-	// Verify rule-provider mirror, interval clamping, and universal proxy injection without double-prefixing.
+	// Verify rule-provider mirror, interval clamping, safe path, and universal proxy injection without double-prefixing.
 	rp := doc["rule-providers"].(map[string]any)
 	rejectRP := rp["reject"].(map[string]any)
 	if rejectRP["proxy"] != "ProxySelect" {
 		t.Fatalf("expected reject rule-provider proxy=ProxySelect, got %v", rejectRP["proxy"])
+	}
+	if p, ok := rejectRP["path"].(string); !ok || !strings.HasPrefix(p, "./providers/rp_") || !strings.HasSuffix(p, ".mrs") {
+		t.Fatalf("expected sanitized rule-provider .mrs path under ./providers/, got %v", rejectRP["path"])
 	}
 	if rejectRP["interval"] != defaultMinProviderInterval {
 		t.Fatalf("expected reject rule-provider interval=%d, got %v", defaultMinProviderInterval, rejectRP["interval"])
@@ -218,8 +262,17 @@ rules:
 		t.Fatalf("mirror prefix was applied twice: %v", mirroredRP["url"])
 	}
 
-	// Verify DNS sanitization: private/CGNAT system DNS filtered out, public DNS retained.
+	// Verify DNS privacy: no fallback race, no dns.listen, foreign DoH bound to ProxySelect, domestic policy for +.cn.
 	dnsMap := doc["dns"].(map[string]any)
+	if _, exists := dnsMap["listen"]; exists {
+		t.Fatalf("expected dns.listen stripped")
+	}
+	if _, exists := dnsMap["fallback"]; exists {
+		t.Fatalf("expected dns.fallback removed to stop leaking unmatched foreign domains")
+	}
+	if dnsMap["use-hosts"] != false || dnsMap["use-system-hosts"] != false {
+		t.Fatalf("expected use-hosts/use-system-hosts disabled, got %#v", dnsMap)
+	}
 	bootstrap := toStringSlice(dnsMap["default-nameserver"])
 	for _, s := range bootstrap {
 		if s == "system" || strings.HasPrefix(s, "dhcp://") || s == "invalid-host" || s == "192.168.31.1" || s == "100.64.0.1" {
@@ -229,20 +282,35 @@ rules:
 	if !containsAll(bootstrap, "114.114.114.114", "223.5.5.5", "119.29.29.29", "211.136.192.6") {
 		t.Fatalf("missing expected bootstrap DNS servers in %v", bootstrap)
 	}
+	nsList := toStringSlice(dnsMap["nameserver"])
+	if len(nsList) == 0 || !strings.Contains(nsList[0], "#ProxySelect") {
+		t.Fatalf("expected nameserver bound to #ProxySelect foreign DoH, got %v", nsList)
+	}
+	for _, s := range nsList {
+		if strings.Contains(s, "211.136.192.6") {
+			t.Fatalf("plain ISP DNS must not appear in primary nameserver: %v", nsList)
+		}
+	}
+	if _, hasCN := dnsMap["nameserver-policy"].(map[string]any)["+.cn"]; !hasCN {
+		t.Fatalf("expected +.cn in dns.nameserver-policy, got %#v", dnsMap["nameserver-policy"])
+	}
 	if dnsMap["enhanced-mode"] != "fake-ip" || dnsMap["cache-algorithm"] != "arc" {
 		t.Fatalf("unexpected dns override fields: %#v", dnsMap)
 	}
 
-	// Verify rule order and GEOSITE stripping when AllowGeoSite=false.
+	// Verify rule order: IPv6 fast-reject -> prepend -> private CIDR DIRECT -> existing -> GEOIP,CN,DIRECT -> MATCH.
 	rules := toStringSlice(doc["rules"])
-	if len(rules) < 10 {
+	if len(rules) < 11 {
 		t.Fatalf("expected merged rules, got %v", rules)
 	}
 	if indexOf(rules, "GEOSITE,cn,DIRECT") >= 0 {
 		t.Fatalf("expected GEOSITE rule stripped when AllowGeoSite=false, got %v", rules)
 	}
-	if rules[0] != "DOMAIN-SUFFIX,internal.corp,DIRECT" {
-		t.Fatalf("expected prepend rule first, got %v", rules[0])
+	if rules[0] != "IP-CIDR6,::/0,REJECT,no-resolve" {
+		t.Fatalf("expected IPv6 fast-reject first when EnableIpv6=false, got %v", rules[0])
+	}
+	if rules[1] != "DOMAIN-SUFFIX,internal.corp,DIRECT" {
+		t.Fatalf("expected prepend rule after IPv6 reject, got %v", rules[1])
 	}
 	geoIdx := indexOf(rules, "GEOIP,CN,DIRECT")
 	matchIdx := indexOf(rules, "MATCH,ProxySelect")
@@ -307,9 +375,11 @@ rules:
 	}
 
 	const secret = "cycle-test-secret-token"
+	const proxySecret = "cycle-test-proxy-token"
 	optsJSON, _ := json.Marshal(OverrideOptions{
 		ControllerPort:       0,
 		ControllerSecret:     secret,
+		ProxySecret:          proxySecret,
 		MixedPort:            0, // tests normalization to defaultMixedPort, override below with ephemeral-safe port
 		Mode:                 "rule",
 		TunStack:             "mixed",
@@ -327,18 +397,44 @@ rules:
 	if err := BuildConfig(baseYAMLPath, runtimeYAMLPath, string(finalOverrideBytes)); err != nil {
 		t.Fatalf("BuildConfig failed: %v", err)
 	}
+	runtimeBytes, err := os.ReadFile(runtimeYAMLPath)
+	if err != nil {
+		t.Fatalf("read runtime yaml: %v", err)
+	}
+	if strings.Contains(string(runtimeBytes), secret) || strings.Contains(string(runtimeBytes), proxySecret) {
+		t.Fatalf("runtime.yaml on disk must not contain in-memory secrets")
+	}
 
 	var baselineGoroutines int
 	client := &http.Client{Timeout: 2 * time.Second}
 
 	const cycles = 30
 	for i := 0; i < cycles; i++ {
+		setSessionSecrets(secret, proxySecret)
 		port, err := ApplyTunConfig(runtimeYAMLPath, -1)
 		if err != nil {
 			t.Fatalf("cycle %d ApplyTunConfig failed: %v", i, err)
 		}
 		if port <= 0 || !IsRunning() {
 			t.Fatalf("cycle %d expected running state with valid port, got port=%d running=%v", i, port, IsRunning())
+		}
+
+		// Local mixed-port HTTP proxy must reject unauthenticated requests with 407.
+		if i == 0 {
+			proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+			proxyClient := &http.Client{
+				Timeout:   2 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+			}
+			req, _ := http.NewRequest(http.MethodGet, "http://example.invalid/", nil)
+			resp, err := proxyClient.Do(req)
+			if err != nil {
+				t.Fatalf("cycle 0 unauth proxy request failed: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusProxyAuthRequired {
+				t.Fatalf("cycle 0 expected 407 Proxy Auth Required on unauthenticated mixed-port, got %d", resp.StatusCode)
+			}
 		}
 
 		// Unauthorized request must fail with 401.

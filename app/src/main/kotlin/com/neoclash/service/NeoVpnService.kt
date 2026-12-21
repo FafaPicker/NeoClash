@@ -163,32 +163,35 @@ class NeoVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .setMetered(false)
 
-        // Exclude multicast (224.0.0.0/4 for casting/mDNS) and optional RFC1918 LAN ranges.
+        // Exclude multicast (casting/mDNS) and RFC1918 LAN ranges only when bypassLan is enabled so
+        // untrusted public Wi-Fi users can strictly contain LAN/multicast traffic inside the tunnel.
         // Loopback (127.0.0.0/8, ::1/128) and 255.255.255.255 are inherently excluded by Android
         // and rejected by VpnService.check() with IllegalArgumentException("Bad address").
-        val ipv4Excludes = buildList {
-            add("224.0.0.0" to 4)
-            if (settings.bypassLan) {
-                add("10.0.0.0" to 8)
-                add("100.64.0.0" to 10)
-                add("169.254.0.0" to 16)
-                add("172.16.0.0" to 12)
-                add("192.168.0.0" to 16)
+        if (settings.bypassLan) {
+            val ipv4Excludes = listOf(
+                "224.0.0.0" to 4,
+                "10.0.0.0" to 8,
+                "100.64.0.0" to 10,
+                "169.254.0.0" to 16,
+                "172.16.0.0" to 12,
+                "192.168.0.0" to 16
+            )
+            for ((addr, prefix) in ipv4Excludes) {
+                builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
             }
-        }
-        for ((addr, prefix) in ipv4Excludes) {
-            builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
         }
 
+        // Always capture ::/0 into tun0 even when IPv6 is disabled so dual-stack 5G networks never leak
+        // direct IPv6 traffic outside the tunnel; the core fast-rejects ::/0 when enableIpv6 is false.
+        builder.addAddress("fdfe:dcba:9876::1", 126)
+        builder.addRoute("::", 0)
         if (settings.enableIpv6) {
-            builder.addAddress("fdfe:dcba:9876::1", 126)
             builder.addDnsServer("fdfe:dcba:9876::2")
-            builder.addRoute("::", 0)
+        }
+        if (settings.bypassLan) {
             builder.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8))
-            if (settings.bypassLan) {
-                builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
-                builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
-            }
+            builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
+            builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
         }
 
         applyPerAppPolicy(builder, settings)

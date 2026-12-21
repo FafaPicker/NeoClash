@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -39,6 +40,9 @@ var (
 	initErr          error
 	coreMu           sync.Mutex
 	stageMu          sync.Mutex
+	secretMu         sync.RWMutex
+	memCtrlSecret    string
+	memProxySecret   string
 	stagedCfg        *stagedParsedConfig
 	running          atomic.Bool
 	applySeq         atomic.Uint64
@@ -80,6 +84,7 @@ func BuildConfig(basePath string, outPath string, overrideJson string) error {
 	if err != nil {
 		return err
 	}
+	setSessionSecrets(opts.ControllerSecret, opts.ProxySecret)
 	if !opts.AllowGeoSite && hasLocalGeoSite() {
 		opts.AllowGeoSite = true
 	}
@@ -136,6 +141,20 @@ func ApplyTunConfig(runtimeYamlPath string, detachedFd int) (int, error) {
 		cfg.General.Tun.FileDescriptor = 0
 	}
 
+	// Enforce loopback-only inbound and inject ephemeral auth secrets solely in memory.
+	cfg.General.Inbound.AllowLan = false
+	cfg.General.Inbound.BindAddress = "127.0.0.1"
+	ctrlSecret, proxySecret := getSessionSecrets()
+	if ctrlSecret != "" {
+		if cfg.Controller == nil {
+			cfg.Controller = &config.Controller{}
+		}
+		cfg.Controller.Secret = ctrlSecret
+	}
+	if proxySecret != "" {
+		cfg.Users = []auth.AuthUser{{User: "neoclash", Pass: proxySecret}}
+	}
+
 	port, err := ensureControllerLocked(cfg.Controller)
 	if err != nil {
 		_ = closeRawFd(detachedFd)
@@ -159,6 +178,7 @@ func SuspendCore() error {
 
 	cancelPostApplyScavengeLocked()
 	clearStagedConfig()
+	setSessionSecrets("", "")
 	if err := applyDormantConfig(); err != nil {
 		return err
 	}
@@ -235,6 +255,19 @@ func clearStagedConfig() {
 	stageMu.Lock()
 	stagedCfg = nil
 	stageMu.Unlock()
+}
+
+func setSessionSecrets(ctrlSecret, proxySecret string) {
+	secretMu.Lock()
+	memCtrlSecret = ctrlSecret
+	memProxySecret = proxySecret
+	secretMu.Unlock()
+}
+
+func getSessionSecrets() (string, string) {
+	secretMu.RLock()
+	defer secretMu.RUnlock()
+	return memCtrlSecret, memProxySecret
 }
 
 // Return short-lived YAML/rule parsing spikes to the OS once startup settles.

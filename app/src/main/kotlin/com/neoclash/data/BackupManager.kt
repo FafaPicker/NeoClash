@@ -8,6 +8,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.IOException
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 @Serializable
 data class BackupProfileEntry(
@@ -32,7 +40,8 @@ data class BackupSettingsPayload(
     val autoUpdateOnConnect: Boolean = true,
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
-    val unifiedDelay: Boolean = true
+    val unifiedDelay: Boolean = true,
+    val enforceTlsVerify: Boolean = true
 ) {
     companion object {
         fun fromUserSettings(settings: UserSettings): BackupSettingsPayload = BackupSettingsPayload(
@@ -50,16 +59,34 @@ data class BackupSettingsPayload(
             autoUpdateOnConnect = settings.autoUpdateOnConnect,
             bootAutoResume = settings.bootAutoResume,
             ruleProviderMirror = settings.ruleProviderMirror,
-            unifiedDelay = settings.unifiedDelay
+            unifiedDelay = settings.unifiedDelay,
+            enforceTlsVerify = settings.enforceTlsVerify
         )
     }
 }
+
+@Serializable
+data class EncryptedBackupPayload(
+    val kdf: String = "PBKDF2WithHmacSHA256",
+    val iterations: Int = 120_000,
+    val saltBase64: String,
+    val ivBase64: String,
+    val ciphertextBase64: String
+)
+
+@Serializable
+private data class SecretBackupContent(
+    val profiles: List<BackupProfileEntry>,
+    val settings: BackupSettingsPayload
+)
 
 @Serializable
 data class BackupDocument(
     val schemaVersion: Int = 1,
     val exportedAtEpochMs: Long = 0L,
     val redacted: Boolean = true,
+    val encrypted: Boolean = false,
+    val encryptedPayload: EncryptedBackupPayload? = null,
     val profiles: List<BackupProfileEntry> = emptyList(),
     val settings: BackupSettingsPayload = BackupSettingsPayload()
 )
@@ -72,6 +99,13 @@ data class BackupImportSummary(
 
 object BackupManager {
 
+    private const val KDF_ALGO = "PBKDF2WithHmacSHA256"
+    private const val KDF_ITERATIONS = 120_000
+    private const val KEY_LENGTH_BITS = 256
+    private const val SALT_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val GCM_TAG_BITS = 128
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -82,27 +116,50 @@ object BackupManager {
         profiles: List<SubscriptionProfile>,
         settings: UserSettings,
         redactUrls: Boolean,
+        redactPackages: Boolean = redactUrls,
+        passphrase: String? = null,
         exportedAtEpochMs: Long = System.currentTimeMillis(),
         rawYamlLoader: (String) -> String? = { null }
     ): String {
-        val exportedProfiles = if (redactUrls) {
-            emptyList()
-        } else {
-            profiles.mapNotNull { profile ->
-                if (profile.url.isNotBlank()) {
-                    BackupProfileEntry(name = profile.name, url = profile.url)
-                } else {
-                    val yaml = rawYamlLoader(profile.id)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    BackupProfileEntry(name = profile.name, url = "", yamlContent = yaml)
-                }
+        val settingsPayload = BackupSettingsPayload.fromUserSettings(settings).let { base ->
+            if (redactPackages) base.copy(perAppMode = PerAppMode.OFF, perAppPackages = emptySet()) else base
+        }
+        if (redactUrls) {
+            val doc = BackupDocument(
+                schemaVersion = 1,
+                exportedAtEpochMs = exportedAtEpochMs,
+                redacted = true,
+                encrypted = false,
+                profiles = emptyList(),
+                settings = settingsPayload
+            )
+            return json.encodeToString(doc)
+        }
+
+        val secret = passphrase?.takeIf { it.length >= 6 }
+            ?: throw IllegalArgumentException("完整导出必须设置至少 6 位加密口令")
+        val exportedProfiles = profiles.mapNotNull { profile ->
+            if (profile.url.isNotBlank()) {
+                BackupProfileEntry(name = profile.name, url = profile.url)
+            } else {
+                val yaml = rawYamlLoader(profile.id)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                BackupProfileEntry(name = profile.name, url = "", yamlContent = yaml)
             }
         }
+        val plaintext = json.encodeToString(
+            SecretBackupContent(
+                profiles = exportedProfiles,
+                settings = BackupSettingsPayload.fromUserSettings(settings)
+            )
+        )
         val doc = BackupDocument(
             schemaVersion = 1,
             exportedAtEpochMs = exportedAtEpochMs,
-            redacted = redactUrls,
-            profiles = exportedProfiles,
-            settings = BackupSettingsPayload.fromUserSettings(settings)
+            redacted = false,
+            encrypted = true,
+            encryptedPayload = encryptString(plaintext, secret),
+            profiles = emptyList(),
+            settings = BackupSettingsPayload()
         )
         return json.encodeToString(doc)
     }
@@ -113,6 +170,8 @@ object BackupManager {
         require(doc.schemaVersion >= 1) { "不支持的备份版本: ${doc.schemaVersion}" }
         return doc
     }
+
+    fun parseAndCheckEncrypted(rawJson: String): Boolean = parseBackupJson(rawJson).encrypted
 
     suspend fun writeToUri(context: Context, uri: Uri, content: String) = withContext(Dispatchers.IO) {
         val out = context.contentResolver.openOutputStream(uri)
@@ -126,17 +185,36 @@ object BackupManager {
         input.bufferedReader().use { it.readText() }
     }
 
+    internal fun resolveDocumentPayload(
+        doc: BackupDocument,
+        passphrase: String?
+    ): Pair<List<BackupProfileEntry>, BackupSettingsPayload> {
+        if (!doc.encrypted) {
+            return doc.profiles to doc.settings
+        }
+        val payload = doc.encryptedPayload ?: throw IllegalArgumentException("加密备份缺少密文数据")
+        val secret = passphrase?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalArgumentException("请输入备份解密口令")
+        val decrypted = decryptString(payload, secret)
+        val content = json.decodeFromString<SecretBackupContent>(decrypted)
+        return content.profiles to content.settings
+    }
+
     suspend fun importBackup(
         rawJson: String,
         preferences: AppPreferences,
         profileRepository: ProfileRepository,
         useLocalProxy: Boolean,
-        mixedPort: Int
+        mixedPort: Int,
+        proxySecret: String = "",
+        passphrase: String? = null
     ): BackupImportSummary {
         val doc = parseBackupJson(rawJson)
-        preferences.importSettingsSnapshot(doc.settings)
+        val (resolvedProfiles, resolvedSettings) = resolveDocumentPayload(doc, passphrase)
 
-        if (doc.redacted || doc.profiles.isEmpty()) {
+        preferences.importSettingsSnapshot(resolvedSettings)
+
+        if (doc.redacted || resolvedProfiles.isEmpty()) {
             return BackupImportSummary(
                 redacted = doc.redacted,
                 importedProfiles = 0,
@@ -153,7 +231,7 @@ object BackupManager {
         var failed = 0
         var firstImportedId: String? = null
 
-        for (entry in doc.profiles) {
+        for (entry in resolvedProfiles) {
             val cleanUrl = entry.url.trim()
             if (cleanUrl.isNotEmpty()) {
                 if (cleanUrl in existingUrls) continue
@@ -162,7 +240,8 @@ object BackupManager {
                         name = entry.name,
                         url = cleanUrl,
                         useLocalProxy = useLocalProxy,
-                        mixedPort = mixedPort
+                        mixedPort = mixedPort,
+                        proxySecret = proxySecret
                     )
                 }.getOrNull()
                 if (saved != null) {
@@ -194,5 +273,51 @@ object BackupManager {
             importedProfiles = imported,
             failedProfiles = failed
         )
+    }
+
+    private fun encryptString(plaintext: String, passphrase: String): EncryptedBackupPayload {
+        val random = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
+        val iv = ByteArray(IV_BYTES).also(random::nextBytes)
+        val key = deriveAesKey(passphrase, salt, KDF_ITERATIONS)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val encoder = Base64.getEncoder()
+        return EncryptedBackupPayload(
+            kdf = KDF_ALGO,
+            iterations = KDF_ITERATIONS,
+            saltBase64 = encoder.encodeToString(salt),
+            ivBase64 = encoder.encodeToString(iv),
+            ciphertextBase64 = encoder.encodeToString(ciphertext)
+        )
+    }
+
+    private fun decryptString(payload: EncryptedBackupPayload, passphrase: String): String {
+        require(payload.kdf == KDF_ALGO && payload.iterations in 10_000..1_000_000) {
+            "不支持的备份加密参数"
+        }
+        val decoder = Base64.getDecoder()
+        val salt = decoder.decode(payload.saltBase64)
+        val iv = decoder.decode(payload.ivBase64)
+        val ciphertext = decoder.decode(payload.ciphertextBase64)
+        val key = deriveAesKey(passphrase, salt, payload.iterations)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: AEADBadTagException) {
+            throw IllegalArgumentException("备份口令错误或备份文件已损坏")
+        }
+    }
+
+    private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
+        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_LENGTH_BITS)
+        try {
+            val bytes = SecretKeyFactory.getInstance(KDF_ALGO).generateSecret(spec).encoded
+            return SecretKeySpec(bytes, "AES")
+        } finally {
+            spec.clearPassword()
+        }
     }
 }

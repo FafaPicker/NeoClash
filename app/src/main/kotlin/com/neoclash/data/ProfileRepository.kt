@@ -10,6 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -34,6 +35,7 @@ class ProfileRepository(
 
     private val directClient = (baseHttpClient?.newBuilder() ?: OkHttpClient.Builder())
         .proxy(Proxy.NO_PROXY)
+        .followSslRedirects(false)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
@@ -53,14 +55,13 @@ class ProfileRepository(
         url: String,
         existingId: String? = null,
         useLocalProxy: Boolean = false,
-        mixedPort: Int = 7890
+        mixedPort: Int = 0,
+        proxySecret: String = ""
     ): SubscriptionProfile = withContext(Dispatchers.IO) {
         val trimmedUrl = url.trim()
-        require(trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://")) {
-            "仅支持 http/https 订阅地址"
-        }
+        requireHttpsUrl(trimmedUrl)
 
-        val (body, userInfo) = downloadWithFallback(trimmedUrl, useLocalProxy, mixedPort)
+        val (body, userInfo) = downloadWithFallback(trimmedUrl, useLocalProxy, mixedPort, proxySecret)
         validateClashYaml(body)
         val id = existingId ?: UUID.randomUUID().toString()
         val profile = SubscriptionProfile(
@@ -117,7 +118,8 @@ class ProfileRepository(
         profileId: String,
         maxAgeMs: Long = 24L * 60 * 60 * 1000,
         useLocalProxy: Boolean,
-        mixedPort: Int
+        mixedPort: Int,
+        proxySecret: String = ""
     ): Boolean {
         val current = getProfile(profileId) ?: return false
         if (current.url.isBlank()) return false
@@ -127,24 +129,35 @@ class ProfileRepository(
             url = current.url,
             existingId = current.id,
             useLocalProxy = useLocalProxy,
-            mixedPort = mixedPort
+            mixedPort = mixedPort,
+            proxySecret = proxySecret
         )
         return true
     }
 
-    // Try local proxy first when VPN is active; fall back to direct physical network once
-    // if all current nodes are dead, preventing a chicken-and-egg subscription update deadlock.
+    // Try authenticated local proxy first when VPN is active; fall back to direct HTTPS physical network
+    // once if all current nodes are dead, preventing a chicken-and-egg subscription update deadlock.
     private fun downloadWithFallback(
         url: String,
         useLocalProxy: Boolean,
-        mixedPort: Int
+        mixedPort: Int,
+        proxySecret: String
     ): Pair<String, SubscriptionUserInfo?> {
         if (useLocalProxy && mixedPort > 0) {
-            val proxiedClient = directClient.newBuilder()
+            val builder = directClient.newBuilder()
                 .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(12, TimeUnit.SECONDS)
-                .build()
+            if (proxySecret.isNotBlank()) {
+                val credential = Credentials.basic("neoclash", proxySecret)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) return@proxyAuthenticator null
+                    response.request.newBuilder()
+                        .header("Proxy-Authorization", credential)
+                        .build()
+                }
+            }
+            val proxiedClient = builder.build()
             runCatching { return executeFetch(proxiedClient, url) }
         }
         return executeFetch(directClient, url)
@@ -157,6 +170,9 @@ class ProfileRepository(
             .get()
             .build()
         client.newCall(req).execute().use { resp ->
+            if (!resp.request.isHttps) {
+                throw IOException("已拦截不安全的 HTTP 明文重定向")
+            }
             if (!resp.isSuccessful) {
                 throw IOException("订阅请求失败: HTTP ${resp.code}")
             }
@@ -191,6 +207,22 @@ class ProfileRepository(
 
     companion object {
         private val validTopLevelKeys = listOf("proxies:", "proxy-providers:", "proxy-groups:", "rules:")
+
+        fun requireHttpsUrl(rawUrl: String) {
+            require(rawUrl.trim().startsWith("https://", ignoreCase = true)) {
+                "出于安全考虑，仅支持 https:// 加密订阅链接"
+            }
+        }
+
+        // Mask subscription path/query tokens before rendering in UI so accessibility readers/screenshots cannot leak them.
+        fun maskSubscriptionUrl(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return "本地 YAML 导入"
+            val schemeIdx = trimmed.indexOf("://")
+            if (schemeIdx < 0) return "•••"
+            val pathStart = trimmed.indexOfAny(charArrayOf('/', '?', '#'), schemeIdx + 3)
+            return if (pathStart < 0) trimmed else "${trimmed.substring(0, pathStart)}/•••"
+        }
 
         // Reject HTTP 200 HTML/captive-portal error bodies before overwriting a working local profile.
         fun validateClashYaml(raw: String) {

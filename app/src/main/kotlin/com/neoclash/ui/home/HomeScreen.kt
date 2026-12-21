@@ -144,7 +144,7 @@ fun HomeScreen(
                 }
 
                 val subtitle = when (coreStatus.state) {
-                    VpnState.ACTIVE -> "配置：${coreStatus.activeProfileName ?: "-"} · 控制面 127.0.0.1:${coreStatus.controllerPort}"
+                    VpnState.ACTIVE -> "当前配置：${coreStatus.activeProfileName ?: "-"}"
                     VpnState.STOPPED -> "零常驻转发，随时准备连接"
                     else -> "正在切换核心状态..."
                 }
@@ -291,7 +291,8 @@ fun HomeScreen(
                                                     url = activeProfile.url,
                                                     existingId = activeProfile.id,
                                                     useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                                                    mixedPort = coreStatus.mixedPort
+                                                    mixedPort = coreStatus.mixedPort,
+                                                    proxySecret = app.coreController.proxySecret
                                                 )
                                                 if (coreStatus.state == VpnState.ACTIVE) {
                                                     NeoVpnService.reload(context)

@@ -18,6 +18,10 @@ class AutomationReceiver : BroadcastReceiver() {
         if (action != ACTION_CONNECT && action != ACTION_DISCONNECT && action != ACTION_RELOAD) {
             return
         }
+        // Short-circuit synchronously before goAsync/IO when external broadcasts are disabled.
+        if (!isBroadcastGateOpen) {
+            return
+        }
 
         val app = context.applicationContext as NeoClashApp
         val providedToken = intent.getStringExtra(EXTRA_TOKEN)
@@ -57,6 +61,9 @@ class AutomationReceiver : BroadcastReceiver() {
         const val ACTION_DISCONNECT = "com.neoclash.action.DISCONNECT"
         const val ACTION_RELOAD = "com.neoclash.action.RELOAD"
         const val EXTRA_TOKEN = "token"
+
+        @Volatile
+        var isBroadcastGateOpen: Boolean = false
 
         fun isAuthorized(enabled: Boolean, expectedToken: String, providedToken: String?): Boolean {
             if (!enabled || expectedToken.isBlank() || providedToken.isNullOrBlank()) {
