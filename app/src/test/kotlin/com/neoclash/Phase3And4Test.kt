@@ -310,4 +310,33 @@ class Phase3And4Test {
         // Non-selectable URLTest group should ignore manual pending selection override.
         assertEquals("🇭🇰 HK 01", overlaid.groups[1].now)
     }
+
+    @Test
+    fun profileYamlPreviewParser_unescapesYamlUnicodeAndQuotedStrings() {
+        val yaml = """
+            proxies:
+              - { name: "\U0001F1ED\U0001F1F0 \U00002708 HK \"01\" #fast", type: vless, server: 1.1.1.1, port: 443 }
+              - name: "\uD83D\uDE80 \x4A\x50 Node"
+                type: trojan
+                server: 2.2.2.2
+              - name: 'US ''West'' #raw'
+                type: hy2
+                server: 3.3.3.3
+            proxy-groups:
+              - name: "\U0001F680 Proxy"
+                type: select
+                proxies:
+                  - "\U0001F1ED\U0001F1F0 \U00002708 HK \"01\" #fast"
+                  - "\uD83D\uDE80 \x4A\x50 Node"
+                  - 'US ''West'' #raw'
+        """.trimIndent()
+
+        val snap = ProfileYamlPreviewParser.parse(yaml)
+        assertEquals(listOf("🚀 Proxy"), snap.groups.map { it.name })
+        val expectedMembers = listOf("🇭🇰 ✈ HK \"01\" #fast", "🚀 JP Node", "US 'West' #raw")
+        assertEquals(expectedMembers, snap.groups[0].all)
+        assertEquals("VLESS", snap.nodesByName[expectedMembers[0]]?.type)
+        assertEquals("Trojan", snap.nodesByName[expectedMembers[1]]?.type)
+        assertEquals("Hysteria2", snap.nodesByName[expectedMembers[2]]?.type)
+    }
 }

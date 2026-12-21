@@ -80,6 +80,11 @@ fun HomeScreen(
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var isRefreshingSub by remember { mutableStateOf(false) }
     var profileMenuExpanded by remember { mutableStateOf(false) }
+    val appVersion = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty()
+    }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -334,7 +339,18 @@ fun HomeScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        if (appVersion.isNotBlank()) {
+            Text(
+                text = "v$appVersion",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(top = 4.dp, bottom = 8.dp)
+            )
+        } else {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
     }
 }
 

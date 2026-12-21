@@ -352,8 +352,20 @@ object ProfileYamlPreviewParser {
         var inSingle = false
         var inDouble = false
         var bracketDepth = 0
-        for (ch in text) {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
             when {
+                inDouble && ch == '\\' && i + 1 < text.length -> {
+                    buf.append(ch).append(text[i + 1])
+                    i += 2
+                    continue
+                }
+                inSingle && ch == '\'' && i + 1 < text.length && text[i + 1] == '\'' -> {
+                    buf.append("''")
+                    i += 2
+                    continue
+                }
                 ch == '\'' && !inDouble -> { inSingle = !inSingle; buf.append(ch) }
                 ch == '"' && !inSingle -> { inDouble = !inDouble; buf.append(ch) }
                 !inSingle && !inDouble && (ch == '[' || ch == '{') -> { bracketDepth++; buf.append(ch) }
@@ -364,6 +376,7 @@ object ProfileYamlPreviewParser {
                 }
                 else -> buf.append(ch)
             }
+            i++
         }
         if (buf.isNotEmpty()) out += buf.toString()
         return out
@@ -372,25 +385,99 @@ object ProfileYamlPreviewParser {
     private fun stripInlineComment(line: String): String {
         var inSingle = false
         var inDouble = false
-        for (i in line.indices) {
+        var i = 0
+        while (i < line.length) {
             val ch = line[i]
-            if (ch == '\'' && !inDouble) inSingle = !inSingle
-            else if (ch == '"' && !inSingle) inDouble = !inDouble
-            else if (ch == '#' && !inSingle && !inDouble && (i == 0 || line[i - 1].isWhitespace())) {
-                return line.substring(0, i)
+            when {
+                inDouble && ch == '\\' && i + 1 < line.length -> {
+                    i += 2
+                    continue
+                }
+                inSingle && ch == '\'' && i + 1 < line.length && line[i + 1] == '\'' -> {
+                    i += 2
+                    continue
+                }
+                ch == '\'' && !inDouble -> inSingle = !inSingle
+                ch == '"' && !inSingle -> inDouble = !inDouble
+                ch == '#' && !inSingle && !inDouble && (i == 0 || line[i - 1].isWhitespace()) -> {
+                    return line.substring(0, i)
+                }
             }
+            i++
         }
         return line
     }
 
     private fun unquote(value: String): String {
         if (value.length >= 2) {
-            if ((value.startsWith("\"") && value.endsWith("\"")) ||
-                (value.startsWith("'") && value.endsWith("'"))
-            ) {
-                return value.substring(1, value.length - 1)
+            if (value.startsWith("\"") && value.endsWith("\"")) {
+                return unescapeDoubleQuoted(value.substring(1, value.length - 1))
+            }
+            if (value.startsWith("'") && value.endsWith("'")) {
+                return value.substring(1, value.length - 1).replace("''", "'")
             }
         }
         return value
+    }
+
+    // YAML double-quoted scalars encode emoji as \UXXXXXXXX or \uXXXX sequences; mihomo decodes them via yaml.v3
+    // when connected, so the offline preview parser must decode them too.
+    private fun unescapeDoubleQuoted(raw: String): String {
+        if ('\\' !in raw) return raw
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch != '\\' || i + 1 >= raw.length) {
+                sb.append(ch)
+                i++
+                continue
+            }
+            val next = raw[i + 1]
+            when (next) {
+                '0' -> { sb.append('\u0000'); i += 2 }
+                'a' -> { sb.append('\u0007'); i += 2 }
+                'b' -> { sb.append('\b'); i += 2 }
+                't', '\t' -> { sb.append('\t'); i += 2 }
+                'n' -> { sb.append('\n'); i += 2 }
+                'v' -> { sb.append('\u000B'); i += 2 }
+                'f' -> { sb.append('\u000C'); i += 2 }
+                'r' -> { sb.append('\r'); i += 2 }
+                'e' -> { sb.append('\u001B'); i += 2 }
+                ' ' -> { sb.append(' '); i += 2 }
+                '"' -> { sb.append('"'); i += 2 }
+                '/' -> { sb.append('/'); i += 2 }
+                '\\' -> { sb.append('\\'); i += 2 }
+                'N' -> { sb.append('\u0085'); i += 2 }
+                '_' -> { sb.append('\u00A0'); i += 2 }
+                'L' -> { sb.append('\u2028'); i += 2 }
+                'P' -> { sb.append('\u2029'); i += 2 }
+                'x' -> {
+                    val cp = parseHexCodePoint(raw, i + 2, 2)
+                    if (cp != null) { sb.append(cp.toChar()); i += 4 } else { sb.append(ch).append(next); i += 2 }
+                }
+                'u' -> {
+                    val cp = parseHexCodePoint(raw, i + 2, 4)
+                    if (cp != null) { sb.append(cp.toChar()); i += 6 } else { sb.append(ch).append(next); i += 2 }
+                }
+                'U' -> {
+                    val cp = parseHexCodePoint(raw, i + 2, 8)
+                    if (cp != null && Character.isValidCodePoint(cp)) {
+                        sb.appendCodePoint(cp)
+                        i += 10
+                    } else {
+                        sb.append(ch).append(next)
+                        i += 2
+                    }
+                }
+                else -> { sb.append(ch).append(next); i += 2 }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parseHexCodePoint(text: String, start: Int, digitCount: Int): Int? {
+        if (start + digitCount > text.length) return null
+        return text.substring(start, start + digitCount).toIntOrNull(16)
     }
 }
