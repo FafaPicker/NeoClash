@@ -135,7 +135,7 @@ data class UserSettings(
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
     val unifiedDelay: Boolean = true,
-    val enforceTlsVerify: Boolean = true
+    val enforceTlsVerify: Boolean = false
 ) {
     fun toKernelTunParams(): KernelTunParams = KernelTunParams(
         mtu = tunMtu,

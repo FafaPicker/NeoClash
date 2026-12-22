@@ -247,13 +247,14 @@ fun ProxiesScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            errorMessage?.let { msg ->
-                                Text(
-                                    msg,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
+                        }
+                        errorMessage?.let { msg ->
+                            Text(
+                                msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 6.dp)
+                            )
                         }
 
                         LazyVerticalGrid(
@@ -350,6 +351,13 @@ fun ProxiesScreen(
                                 sessionVm.proxiesSnapshot = sessionVm.proxiesSnapshot.copy(nodesByName = updatedNodes)
                             } else {
                                 reloadProxies()
+                                if (errorMessage == null) {
+                                    errorMessage = if (settings.enforceTlsVerify) {
+                                        "测速失败（全部节点无响应）；当前已开启「强制节点 TLS 证书校验」，若订阅使用自签证书，请到「配置」页关闭后重试"
+                                    } else {
+                                        "测速失败（全部节点无响应），请检查网络、切换节点或更新订阅"
+                                    }
+                                }
                             }
                         }.onFailure { errorMessage = "测速失败: ${it.message}" }
                         isTestingDelay = false

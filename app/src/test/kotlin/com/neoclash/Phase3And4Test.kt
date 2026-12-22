@@ -339,4 +339,21 @@ class Phase3And4Test {
         assertEquals("Trojan", snap.nodesByName[expectedMembers[1]]?.type)
         assertEquals("Hysteria2", snap.nodesByName[expectedMembers[2]]?.type)
     }
+
+    @Test
+    fun profileRepository_countsInsecureTlsNodesAcrossYamlStyles() {
+        val yaml = """
+            proxies:
+              - name: BlockInsecure
+                skip-cert-verify: true
+              - name: BlockSecure
+                skip-cert-verify: false
+              # skip-cert-verify: true
+              - { name: FlowQuoted, "skip-cert-verify": 'True' }
+              - { name: FlowInlineComment, skip-cert-verify: true # temporary }
+              - { name: FlowA, skip-cert-verify: true }, { name: FlowB, skip-cert-verify: "true" }
+        """.trimIndent()
+        assertEquals(5, ProfileRepository.countInsecureTlsNodes(yaml))
+        assertEquals(0, ProfileRepository.countInsecureTlsNodes("proxies:\n  - name: Safe\n    skip-cert-verify: false\n"))
+    }
 }

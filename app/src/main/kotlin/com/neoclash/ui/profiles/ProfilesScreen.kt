@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -84,6 +85,20 @@ fun ProfilesScreen(
     val coreStatus by app.coreController.status.collectAsStateWithLifecycle()
     val settings by app.preferences.settingsFlow.collectAsStateWithLifecycle(initialValue = UserSettings())
     val profiles by app.profileRepository.profiles.collectAsStateWithLifecycle()
+    val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
+    val insecureNodeCount by produceState(
+        initialValue = 0,
+        key1 = activeProfile?.id,
+        key2 = activeProfile?.updatedAtEpochMs
+    ) {
+        value = if (activeProfile == null) {
+            0
+        } else {
+            withContext(Dispatchers.IO) {
+                ProfileRepository.countInsecureTlsNodesInFile(app.profileRepository.getYamlFile(activeProfile.id))
+            }
+        }
+    }
 
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var busyMessage by remember { mutableStateOf<String?>(null) }
@@ -433,6 +448,21 @@ fun ProfilesScreen(
                         }
                     }
                 )
+                if (insecureNodeCount > 0) {
+                    Text(
+                        text = if (settings.enforceTlsVerify) {
+                            "当前订阅有 $insecureNodeCount 个节点跳过证书校验，开启强制校验可能导致连接与测速失败"
+                        } else {
+                            "当前订阅有 $insecureNodeCount 个节点跳过证书校验（已放行），公共 Wi-Fi 下存在中间人风险"
+                        },
+                        color = if (settings.enforceTlsVerify) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
 
                 HorizontalDivider()
                 Row(

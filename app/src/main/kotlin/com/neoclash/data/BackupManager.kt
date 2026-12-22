@@ -41,7 +41,7 @@ data class BackupSettingsPayload(
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
     val unifiedDelay: Boolean = true,
-    val enforceTlsVerify: Boolean = true
+    val enforceTlsVerify: Boolean = false
 ) {
     companion object {
         fun fromUserSettings(settings: UserSettings): BackupSettingsPayload = BackupSettingsPayload(

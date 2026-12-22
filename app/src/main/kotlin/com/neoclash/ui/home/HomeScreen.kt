@@ -33,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -49,6 +50,7 @@ import com.neoclash.NeoClashApp
 import com.neoclash.core.MihomoApiClient
 import com.neoclash.core.TrafficSample
 import com.neoclash.core.VpnState
+import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProxyMode
 import com.neoclash.data.UserSettings
 import com.neoclash.service.NeoVpnService
@@ -62,6 +64,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +79,20 @@ fun HomeScreen(
     val coreStatus by app.coreController.status.collectAsStateWithLifecycle()
     val settings by app.preferences.settingsFlow.collectAsStateWithLifecycle(initialValue = UserSettings())
     val profiles by app.profileRepository.profiles.collectAsStateWithLifecycle()
+    val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
+    val insecureNodeCount by produceState(
+        initialValue = 0,
+        key1 = activeProfile?.id,
+        key2 = activeProfile?.updatedAtEpochMs
+    ) {
+        value = if (activeProfile == null) {
+            0
+        } else {
+            withContext(Dispatchers.IO) {
+                ProfileRepository.countInsecureTlsNodesInFile(app.profileRepository.getYamlFile(activeProfile.id))
+            }
+        }
+    }
 
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var isRefreshingSub by remember { mutableStateOf(false) }
@@ -163,6 +180,14 @@ fun HomeScreen(
                     )
                 }
 
+                if (settings.enforceTlsVerify && insecureNodeCount > 0) {
+                    Text(
+                        "当前订阅有 $insecureNodeCount 个节点跳过证书校验，强制 TLS 校验可能导致连接与测速失败（可在「配置」页关闭）",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
                 (coreStatus.lastError ?: feedbackMessage)?.let { msg ->
                     Text(
                         msg,
@@ -242,7 +267,6 @@ fun HomeScreen(
         }
 
         // 4. Active subscription switcher & Userinfo quota bar
-        val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),

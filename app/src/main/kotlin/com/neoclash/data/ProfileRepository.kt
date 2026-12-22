@@ -207,6 +207,28 @@ class ProfileRepository(
 
     companion object {
         private val validTopLevelKeys = listOf("proxies:", "proxy-providers:", "proxy-groups:", "rules:")
+        private val insecureTlsPattern = Regex(
+            """(?:^|[\s{,])["']?skip-cert-verify["']?\s*:\s*["']?true["']?(?=\s|$|[,}#])""",
+            RegexOption.IGNORE_CASE
+        )
+
+        // Detect self-signed/spoofed-SNI nodes statically so UI can warn without running background log watchers.
+        fun countInsecureTlsNodes(yaml: String): Int =
+            yaml.lineSequence().sumOf(::countInsecureTlsNodesInLine)
+
+        fun countInsecureTlsNodesInFile(file: File): Int {
+            if (!file.exists()) return 0
+            return runCatching {
+                file.bufferedReader().useLines { lines ->
+                    lines.sumOf(::countInsecureTlsNodesInLine)
+                }
+            }.getOrDefault(0)
+        }
+
+        private fun countInsecureTlsNodesInLine(line: String): Int {
+            val trimmed = line.trimStart()
+            return if (trimmed.startsWith("#")) 0 else insecureTlsPattern.findAll(trimmed).count()
+        }
 
         fun requireHttpsUrl(rawUrl: String) {
             require(rawUrl.trim().startsWith("https://", ignoreCase = true)) {

@@ -85,7 +85,8 @@ class Phase2CoreTest {
         assertEquals("1800", obj["min_test_interval_sec"]?.jsonPrimitive?.content)
         assertEquals("https://mirror.example.invalid/", obj["rule_provider_mirror"]?.jsonPrimitive?.content)
         assertEquals("true", obj["unified_delay"]?.jsonPrimitive?.content)
-        assertEquals("false", obj["allow_insecure_tls"]?.jsonPrimitive?.content)
+        assertEquals("true", obj["allow_insecure_tls"]?.jsonPrimitive?.content)
+        assertFalse(settings.copy(enforceTlsVerify = true).toOverrideConfig(19090, "unit-secret", emptyList()).allowInsecureTls)
     }
 
     @Test

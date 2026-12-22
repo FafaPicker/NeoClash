@@ -67,7 +67,7 @@ class AppPreferences(private val context: Context) {
             bootAutoResume = prefs[Keys.BOOT_AUTO_RESUME] ?: false,
             ruleProviderMirror = prefs[Keys.RULE_PROVIDER_MIRROR].orEmpty(),
             unifiedDelay = prefs[Keys.UNIFIED_DELAY] ?: true,
-            enforceTlsVerify = prefs[Keys.ENFORCE_TLS_VERIFY] ?: true
+            enforceTlsVerify = prefs[Keys.ENFORCE_TLS_VERIFY] ?: false
         )
     }
 
