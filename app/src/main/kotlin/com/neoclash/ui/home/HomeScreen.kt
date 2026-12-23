@@ -249,13 +249,15 @@ fun HomeScreen(
                     SegmentedButton(
                         selected = settings.proxyMode == mode,
                         onClick = {
+                            if (settings.proxyMode == mode) return@SegmentedButton
                             scope.launch {
                                 feedbackMessage = null
-                                app.preferences.setProxyMode(mode)
-                                if (coreStatus.state == VpnState.ACTIVE) {
-                                    runCatching { app.apiClient.switchMode(mode) }
-                                        .onFailure { feedbackMessage = it.message }
-                                }
+                                runCatching {
+                                    if (coreStatus.state == VpnState.ACTIVE) {
+                                        app.coreController.switchMode(mode)
+                                    }
+                                    app.preferences.setProxyMode(mode)
+                                }.onFailure { feedbackMessage = it.message }
                             }
                         },
                         shape = SegmentedButtonDefaults.itemShape(index, ProxyMode.entries.size)

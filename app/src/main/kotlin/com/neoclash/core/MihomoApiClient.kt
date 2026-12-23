@@ -1,6 +1,5 @@
 package com.neoclash.core
 
-import com.neoclash.data.ProxyMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -125,13 +124,6 @@ class MihomoApiClient(
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
-
-    suspend fun switchMode(mode: ProxyMode) = withContext(Dispatchers.IO) {
-        val port = requireActivePort()
-        val body = """{"mode":"${mode.wireValue}"}""".toRequestBody(jsonMediaType)
-        val req = requestBuilder(port, "configs").patch(body).build()
-        executeExpectSuccess(req)
-    }
 
     suspend fun fetchVersion(): String = withContext(Dispatchers.IO) {
         val port = requireActivePort()

@@ -17,6 +17,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
+	"github.com/metacubex/mihomo/tunnel"
 )
 
 func TestPatchConfigBytes_RuntimeBatteryDnsAndRules(t *testing.T) {
@@ -517,6 +518,97 @@ rules:
 		t.Fatalf("goroutine leak suspected across 30 cycles: baseline=%d final=%d", baselineGoroutines, finalGoroutines)
 	}
 	t.Logf("30-cycle stress passed: baselineGoroutines=%d finalGoroutines=%d", baselineGoroutines, finalGoroutines)
+}
+
+func TestShouldCloseConnectionForGroupSwitch(t *testing.T) {
+	cases := []struct {
+		name      string
+		chains    []string
+		groupName string
+		newLeaf   string
+		want      bool
+	}{
+		{"direct switch changes leaf", []string{"NodeA", "Proxy"}, "Proxy", "NodeB", true},
+		{"nested group switch changes leaf", []string{"NodeA", "Proxy", "AI"}, "Proxy", "NodeB", true},
+		{"unrelated group untouched", []string{"NodeX", "AI"}, "Proxy", "NodeB", false},
+		{"direct untouched", []string{"DIRECT"}, "Proxy", "NodeB", false},
+		{"same resolved leaf preserved", []string{"NodeA", "Auto", "Proxy"}, "Proxy", "NodeA", false},
+		{"load balance closes conservatively", []string{"NodeA", "Proxy"}, "Proxy", "", true},
+		{"empty chains ignored", nil, "Proxy", "NodeB", false},
+	}
+	for _, tc := range cases {
+		if got := shouldCloseConnectionForGroupSwitch(tc.chains, tc.groupName, tc.newLeaf); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSetModeAndResolveLeafNode(t *testing.T) {
+	if err := SetMode("bogus"); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+	if err := SetMode("global"); err == nil {
+		t.Fatal("expected error when core is not running")
+	}
+
+	homeDir := t.TempDir()
+	copyTestCountryMMDB(t, homeDir)
+	if err := InitCore(homeDir, 128); err != nil {
+		t.Fatalf("InitCore failed: %v", err)
+	}
+	basePath := filepath.Join(homeDir, "base.yaml")
+	runtimePath := filepath.Join(homeDir, "runtime.yaml")
+	const sampleYAML = `
+proxies:
+  - name: LocalTestA
+    type: socks5
+    server: 127.0.0.1
+    port: 10801
+  - name: LocalTestB
+    type: socks5
+    server: 127.0.0.1
+    port: 10802
+proxy-groups:
+  - name: Inner
+    type: select
+    proxies:
+      - LocalTestA
+      - LocalTestB
+  - name: Outer
+    type: select
+    proxies:
+      - Inner
+      - LocalTestB
+rules:
+  - MATCH,Outer
+`
+	if err := os.WriteFile(basePath, []byte(sampleYAML), 0o600); err != nil {
+		t.Fatalf("write base yaml: %v", err)
+	}
+	overrideJSON := `{"mode":"rule","controller_port":0,"controller_secret":"mode-test-secret","enable_dns_override":false,"custom_domestic_direct":false}`
+	if err := BuildConfig(basePath, runtimePath, overrideJSON); err != nil {
+		t.Fatalf("BuildConfig failed: %v", err)
+	}
+	if _, err := ApplyTunConfig(runtimePath, -1); err != nil {
+		t.Fatalf("ApplyTunConfig failed: %v", err)
+	}
+	defer func() { _ = SuspendCore() }()
+
+	if err := SetMode("global"); err != nil {
+		t.Fatalf("SetMode global failed: %v", err)
+	}
+	if tunnel.Mode() != tunnel.Global {
+		t.Fatalf("expected tunnel.Global, got %v", tunnel.Mode())
+	}
+	if err := SetMode("rule"); err != nil {
+		t.Fatalf("SetMode rule failed: %v", err)
+	}
+	if tunnel.Mode() != tunnel.Rule {
+		t.Fatalf("expected tunnel.Rule, got %v", tunnel.Mode())
+	}
+	if got := resolveLeafNodeName("Outer"); got != "LocalTestA" {
+		t.Fatalf("expected resolved leaf LocalTestA, got %q", got)
+	}
 }
 
 func copyTestCountryMMDB(t *testing.T, homeDir string) {

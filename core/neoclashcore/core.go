@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
+	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 const (
@@ -197,6 +200,97 @@ func ResetConnections() {
 	closeAllActiveConnections()
 	resolver.ClearCache()
 	resolver.ResetConnection()
+}
+
+// SetMode switches mihomo's tunnel mode in memory while keeping Android embedMode enabled
+// (which blocks PATCH /configs with HTTP 405), and closes all active TUN connections on change.
+func SetMode(mode string) error {
+	normalized := strings.ToLower(strings.TrimSpace(mode))
+	target, ok := tunnel.ModeMapping[normalized]
+	if !ok {
+		return fmt.Errorf("invalid proxy mode: %q", mode)
+	}
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	if !running.Load() {
+		return errors.New("core is not running")
+	}
+	if tunnel.Mode() != target {
+		tunnel.SetMode(target)
+		closeAllActiveConnections()
+	}
+	return nil
+}
+
+// CloseStaleGroupConnections closes active connections traversing groupName whose leaf outbound
+// differs from targetName's resolved leaf node, keeping connections that still hit the same node.
+func CloseStaleGroupConnections(groupName string, targetName string) int {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	if !running.Load() || groupName == "" || targetName == "" || statistic.DefaultManager == nil {
+		return 0
+	}
+	newLeaf := resolveLeafNodeName(targetName)
+	closed := 0
+	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		info := c.Info()
+		if info == nil {
+			return true
+		}
+		if shouldCloseConnectionForGroupSwitch(info.Chain, groupName, newLeaf) {
+			_ = c.Close()
+			closed++
+		}
+		return true
+	})
+	return closed
+}
+
+// resolveLeafNodeName follows deterministic group selections with touch=false to avoid triggering
+// lazy health checks; LoadBalance returns empty so callers close conservatively.
+func resolveLeafNodeName(startName string) string {
+	proxies := tunnel.Proxies()
+	cur, ok := proxies[startName]
+	if !ok || cur == nil {
+		return startName
+	}
+	visited := make(map[string]struct{}, 8)
+	for cur != nil {
+		if cur.Type() == C.LoadBalance {
+			return ""
+		}
+		name := cur.Name()
+		if _, seen := visited[name]; seen {
+			return name
+		}
+		visited[name] = struct{}{}
+		next := cur.Unwrap(nil, false)
+		if next == nil || next.Name() == name {
+			return name
+		}
+		cur = next
+	}
+	return startName
+}
+
+func shouldCloseConnectionForGroupSwitch(chains []string, groupName, newLeaf string) bool {
+	if groupName == "" || len(chains) == 0 {
+		return false
+	}
+	traversed := false
+	for _, entry := range chains {
+		if entry == groupName {
+			traversed = true
+			break
+		}
+	}
+	if !traversed {
+		return false
+	}
+	if newLeaf == "" {
+		return true
+	}
+	return chains[0] != newLeaf
 }
 
 // FreeMemory triggers GC and returns unused physical pages to Android on memory pressure callbacks.

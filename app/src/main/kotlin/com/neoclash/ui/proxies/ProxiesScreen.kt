@@ -298,6 +298,11 @@ fun ProxiesScreen(
                                                 }.onSuccess {
                                                     launch {
                                                         runCatching {
+                                                            app.coreController.closeStaleGroupConnections(currentGroup.name, nodeName)
+                                                        }
+                                                    }
+                                                    launch {
+                                                        runCatching {
                                                             app.proxySnapshotStore.saveLiveSnapshot(activeProfile.id, optimistic)
                                                         }
                                                     }

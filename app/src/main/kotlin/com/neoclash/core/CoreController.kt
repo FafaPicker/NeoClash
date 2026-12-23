@@ -6,6 +6,7 @@ import android.util.Log
 import com.neoclash.data.AppPreferences
 import com.neoclash.data.KernelTunParams
 import com.neoclash.data.ProfileRepository
+import com.neoclash.data.ProxyMode
 import com.neoclash.data.UserSettings
 import com.neoclash.go.neoclashcore.Neoclashcore
 import kotlinx.coroutines.CoroutineScope
@@ -238,6 +239,21 @@ class CoreController(
         }
         if (reloadedProfileId != null) {
             runCatching { onCoreActivated?.invoke(reloadedProfileId) }
+        }
+    }
+
+    // Switch mode via Go instead of PATCH /configs because mihomo enables embedMode on Android (HTTP 405).
+    suspend fun switchMode(mode: ProxyMode) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (_status.value.state != VpnState.ACTIVE) return@withLock
+            Neoclashcore.setMode(mode.wireValue)
+        }
+    }
+
+    suspend fun closeStaleGroupConnections(groupName: String, targetName: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (_status.value.state != VpnState.ACTIVE) return@withLock
+            Neoclashcore.closeStaleGroupConnections(groupName, targetName)
         }
     }
 
