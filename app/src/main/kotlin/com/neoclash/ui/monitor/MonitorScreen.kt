@@ -125,12 +125,12 @@ private fun ConnectionsSubPage(
     }
 
     val filtered = remember(snapshot.connections, search) {
-        val q = search.trim().lowercase()
+        val q = search.trim()
         if (q.isEmpty()) snapshot.connections
         else snapshot.connections.filter {
-            it.host.lowercase().contains(q) ||
-                it.rule.lowercase().contains(q) ||
-                it.chainText.lowercase().contains(q)
+            it.host.contains(q, ignoreCase = true) ||
+                it.rule.contains(q, ignoreCase = true) ||
+                it.chainText.contains(q, ignoreCase = true)
         }
     }
 
@@ -291,9 +291,9 @@ private fun LogsSubPage(
     }
 
     val filtered = remember(entries, search) {
-        val q = search.trim().lowercase()
+        val q = search.trim()
         val list = if (q.isEmpty()) entries else entries.filter {
-            it.payload.lowercase().contains(q) || it.level.lowercase().contains(q)
+            it.payload.contains(q, ignoreCase = true) || it.level.contains(q, ignoreCase = true)
         }
         list.asReversed()
     }

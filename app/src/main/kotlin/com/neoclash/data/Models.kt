@@ -83,7 +83,8 @@ data class SubscriptionProfile(
     val name: String,
     val url: String,
     val updatedAtEpochMs: Long,
-    val userInfo: SubscriptionUserInfo? = null
+    val userInfo: SubscriptionUserInfo? = null,
+    val insecureNodeCount: Int = -1
 )
 
 // Mirrors core/neoclashcore/patcher.go OverrideOptions JSON contract.
@@ -97,6 +98,7 @@ data class OverrideConfig(
     @SerialName("tun_stack") val tunStack: String = TunStack.GVISOR.wireValue,
     @SerialName("tun_mtu") val tunMtu: Int = 1500,
     @SerialName("enable_ipv6") val enableIpv6: Boolean = false,
+    @SerialName("bypass_lan") val bypassLan: Boolean = true,
     @SerialName("enable_dns_override") val enableDnsOverride: Boolean = true,
     @SerialName("system_dns_servers") val systemDnsServers: List<String> = emptyList(),
     @SerialName("custom_domestic_direct") val customDomesticDirect: Boolean = true,
@@ -124,7 +126,7 @@ data class UserSettings(
     val enableIpv6: Boolean = false,
     val bypassLan: Boolean = true,
     val enableDnsOverride: Boolean = true,
-    val appendSystemDns: Boolean = true,
+    val appendSystemDns: Boolean = false,
     val customDomesticDirect: Boolean = true,
     val prependRules: List<String> = emptyList(),
     val perAppMode: PerAppMode = PerAppMode.OFF,
@@ -135,7 +137,7 @@ data class UserSettings(
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
     val unifiedDelay: Boolean = true,
-    val enforceTlsVerify: Boolean = false
+    val enforceTlsVerify: Boolean = true
 ) {
     fun toKernelTunParams(): KernelTunParams = KernelTunParams(
         mtu = tunMtu,
@@ -160,6 +162,7 @@ data class UserSettings(
         tunStack = tunStack.wireValue,
         tunMtu = tunMtu,
         enableIpv6 = enableIpv6,
+        bypassLan = bypassLan,
         enableDnsOverride = enableDnsOverride,
         systemDnsServers = if (appendSystemDns) systemDnsServers else emptyList(),
         customDomesticDirect = customDomesticDirect,

@@ -264,11 +264,43 @@ class Phase3And4Test {
                 port: 1080
         """.trimIndent()
         ProfileRepository.validateClashYaml(valid)
+        ProfileRepository.validateClashYaml("""{"proxies":[{"name":"J1","type":"socks5"}]}""")
 
         assertTrue(runCatching { ProfileRepository.validateClashYaml("   ") }.isFailure)
         assertTrue(runCatching { ProfileRepository.validateClashYaml("<!DOCTYPE html><html>error</html>") }.isFailure)
         assertTrue(runCatching { ProfileRepository.validateClashYaml("<html>502 Bad Gateway</html>") }.isFailure)
         assertTrue(runCatching { ProfileRepository.validateClashYaml("message: expired subscription") }.isFailure)
+        assertTrue(runCatching { ProfileRepository.validateClashYaml("error:\n  rules: invalid") }.isFailure)
+    }
+
+    @Test
+    fun profileYamlPreviewParser_supportsQuotedKeysAndIncludeAllFilters() {
+        val yaml = """
+            proxies:
+              - "name": "HK 01"
+                "type": vless
+              - "name": "HK BAD"
+                "type": vless
+              - "name": "JP 01"
+                "type": trojan
+            proxy-groups:
+              - "name": "HK Auto"
+                "type": url-test
+                include-all: true
+                filter: "HK"
+                exclude-filter: "BAD"
+              - "name": "All Select"
+                "type": select
+                include-all-proxies: true
+                proxies:
+                  - "HK Auto"
+        """.trimIndent()
+        val snap = ProfileYamlPreviewParser.parse(yaml)
+        assertEquals(listOf("HK Auto", "All Select"), snap.groups.map { it.name })
+        assertEquals(listOf("HK 01"), snap.groups[0].all)
+        assertEquals(listOf("HK Auto", "HK 01", "HK BAD", "JP 01"), snap.groups[1].all)
+        assertEquals("VLESS", snap.nodesByName["HK 01"]?.type)
+        assertEquals("Trojan", snap.nodesByName["JP 01"]?.type)
     }
 
     @Test

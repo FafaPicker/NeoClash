@@ -51,7 +51,7 @@ class AppPreferences(private val context: Context) {
             enableIpv6 = prefs[Keys.ENABLE_IPV6] ?: false,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
             enableDnsOverride = prefs[Keys.ENABLE_DNS_OVERRIDE] ?: true,
-            appendSystemDns = prefs[Keys.APPEND_SYSTEM_DNS] ?: true,
+            appendSystemDns = prefs[Keys.APPEND_SYSTEM_DNS] ?: false,
             customDomesticDirect = prefs[Keys.CUSTOM_DOMESTIC_DIRECT] ?: true,
             prependRules = prefs[Keys.PREPEND_RULES]
                 ?.lineSequence()
@@ -67,7 +67,7 @@ class AppPreferences(private val context: Context) {
             bootAutoResume = prefs[Keys.BOOT_AUTO_RESUME] ?: false,
             ruleProviderMirror = prefs[Keys.RULE_PROVIDER_MIRROR].orEmpty(),
             unifiedDelay = prefs[Keys.UNIFIED_DELAY] ?: true,
-            enforceTlsVerify = prefs[Keys.ENFORCE_TLS_VERIFY] ?: false
+            enforceTlsVerify = prefs[Keys.ENFORCE_TLS_VERIFY] ?: true
         )
     }
 
@@ -95,7 +95,7 @@ class AppPreferences(private val context: Context) {
                 existing
             }
         }
-        AutomationReceiver.isBroadcastGateOpen = enabled
+        AutomationReceiver.broadcastGateState = enabled
         return token
     }
 
@@ -131,6 +131,10 @@ class AppPreferences(private val context: Context) {
         prependRules: List<String>,
         ruleProviderMirror: String
     ) {
+        val trimmedMirror = ruleProviderMirror.trim()
+        require(trimmedMirror.isEmpty() || trimmedMirror.startsWith("https://", ignoreCase = true)) {
+            "镜像源前缀必须使用 https://"
+        }
         val cleaned = prependRules
             .asSequence()
             .map { it.trim() }
@@ -139,7 +143,7 @@ class AppPreferences(private val context: Context) {
         context.appDataStore.edit { prefs ->
             prefs[Keys.CUSTOM_DOMESTIC_DIRECT] = customDomesticDirect
             prefs[Keys.PREPEND_RULES] = cleaned
-            prefs[Keys.RULE_PROVIDER_MIRROR] = ruleProviderMirror.trim()
+            prefs[Keys.RULE_PROVIDER_MIRROR] = trimmedMirror
         }
     }
 
@@ -173,6 +177,9 @@ class AppPreferences(private val context: Context) {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
+        val sanitizedMirror = snapshot.ruleProviderMirror.trim().let { raw ->
+            if (raw.isEmpty() || raw.startsWith("https://", ignoreCase = true)) raw else ""
+        }
         context.appDataStore.edit { prefs ->
             prefs[Keys.PROXY_MODE] = snapshot.proxyMode.name
             prefs[Keys.TUN_STACK] = snapshot.tunStack.name
@@ -187,7 +194,7 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.PER_APP_PACKAGES] = snapshot.perAppPackages
             prefs[Keys.AUTO_UPDATE_ON_CONNECT] = snapshot.autoUpdateOnConnect
             prefs[Keys.BOOT_AUTO_RESUME] = snapshot.bootAutoResume
-            prefs[Keys.RULE_PROVIDER_MIRROR] = snapshot.ruleProviderMirror.trim()
+            prefs[Keys.RULE_PROVIDER_MIRROR] = sanitizedMirror
             prefs[Keys.UNIFIED_DELAY] = snapshot.unifiedDelay
             prefs[Keys.ENFORCE_TLS_VERIFY] = snapshot.enforceTlsVerify
         }

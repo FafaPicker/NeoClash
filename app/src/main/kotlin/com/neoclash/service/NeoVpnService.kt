@@ -19,7 +19,6 @@ import com.neoclash.core.CoreController
 import com.neoclash.core.VpnState
 import com.neoclash.data.PerAppMode
 import com.neoclash.data.UserSettings
-import com.neoclash.go.neoclashcore.Neoclashcore
 import com.neoclash.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +41,19 @@ class NeoVpnService : VpnService() {
         val app = application as NeoClashApp
         coreController = app.coreController
         networkTracker = PhysicalNetworkTracker(this) { network, dnsServers, privateDns ->
-            coreController.updateNetworkObservations(dnsServers, privateDns)
+            coreController.onPhysicalNetworkChanged(dnsServers, privateDns)
             val st = coreController.status.value.state
             // Allow binding during STARTING so the initial synchronous seed inside onActivated takes effect.
             if (st == VpnState.ACTIVE || st == VpnState.STARTING) {
                 setUnderlyingNetworks(network?.let { arrayOf(it) })
             }
         }
+        coreController.attachVpnProtector(
+            owner = this,
+            protectFd = { fd -> protect(fd) },
+            protectSocket = { socket -> protect(socket) }
+        )
+        coreController.attachPhysicalNetworkProvider(this) { networkTracker.currentPrimaryNetwork() }
         coreController.attachServiceStopHandler {
             stopSelfCleanly()
         }
@@ -136,18 +141,10 @@ class NeoVpnService : VpnService() {
         super.onRevoke()
     }
 
-    @Suppress("DEPRECATION")
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        // Android never dispatches TRIM_MEMORY_BACKGROUND (40) to a foreground service process;
-        // respond to RUNNING_LOW (10), RUNNING_CRITICAL (15), and UI_HIDDEN (20) instead.
-        if (level >= TRIM_MEMORY_RUNNING_LOW && coreController.status.value.state == VpnState.ACTIVE) {
-            Neoclashcore.freeMemory()
-        }
-    }
-
     override fun onDestroy() {
         networkTracker.stop()
+        coreController.detachVpnProtector(this)
+        coreController.detachPhysicalNetworkProvider(this)
         coreController.attachServiceStopHandler(null)
         serviceScope.cancel()
         super.onDestroy()
@@ -202,10 +199,10 @@ class NeoVpnService : VpnService() {
     private fun applyPerAppPolicy(builder: Builder, settings: UserSettings) {
         when (settings.perAppMode) {
             PerAppMode.OFF -> {
-                builder.addDisallowedApplication(packageName)
+                // Rely on VpnService.protect(fd) for NeoClash's own outbound sockets so Android
+                // Lockdown VPN ("block connections without VPN") stays compatible without self-loopback.
             }
             PerAppMode.BLACKLIST -> {
-                builder.addDisallowedApplication(packageName)
                 for (pkg in settings.perAppPackages) {
                     if (pkg != packageName) {
                         runCatching { builder.addDisallowedApplication(pkg) }
@@ -239,6 +236,8 @@ class NeoVpnService : VpnService() {
 
     private fun stopSelfCleanly() {
         networkTracker.stop()
+        coreController.detachVpnProtector(this)
+        coreController.detachPhysicalNetworkProvider(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

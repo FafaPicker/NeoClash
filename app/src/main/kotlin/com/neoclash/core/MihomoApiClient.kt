@@ -134,9 +134,9 @@ class MihomoApiClient(
         }
     }
 
-    suspend fun fetchProxies(includeGlobal: Boolean = false): ProxiesSnapshot =
+    suspend fun fetchProxies(includeGlobal: Boolean = false, portOverride: Int? = null): ProxiesSnapshot =
         withContext(Dispatchers.IO) {
-            val port = requireActivePort()
+            val port = portOverride?.takeIf { it > 0 } ?: requireActivePort()
             val req = requestBuilder(port, "proxies").get().build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("GET /proxies failed: HTTP ${resp.code}")
@@ -145,9 +145,10 @@ class MihomoApiClient(
             }
         }
 
-    suspend fun selectProxy(groupName: String, nodeName: String) = withContext(Dispatchers.IO) {
-        val port = requireActivePort()
-        val payload = """{"name":${jsonCodec.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(nodeName))}}"""
+    suspend fun selectProxy(groupName: String, nodeName: String, portOverride: Int? = null) =
+        withContext(Dispatchers.IO) {
+            val port = portOverride?.takeIf { it > 0 } ?: requireActivePort()
+            val payload = """{"name":${jsonCodec.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(nodeName))}}"""
         val url = baseUrlBuilder(port)
             .addPathSegment("proxies")
             .addPathSegment(groupName)

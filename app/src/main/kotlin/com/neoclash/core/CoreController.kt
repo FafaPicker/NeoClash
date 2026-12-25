@@ -1,7 +1,9 @@
 package com.neoclash.core
 
 import android.content.Context
+import android.net.Network
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import com.neoclash.data.AppPreferences
 import com.neoclash.data.KernelTunParams
@@ -9,6 +11,7 @@ import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProxyMode
 import com.neoclash.data.UserSettings
 import com.neoclash.go.neoclashcore.Neoclashcore
+import com.neoclash.go.neoclashcore.SocketProtector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +28,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.security.SecureRandom
 
 enum class VpnState {
@@ -52,6 +56,7 @@ class CoreController(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
+    private val protectorLock = Any()
     private val json = Json { encodeDefaults = true }
 
     // Ephemeral 256-bit secrets kept solely in process RAM to block localhost hijacking and port fingerprinting.
@@ -62,29 +67,120 @@ class CoreController(
     val status: StateFlow<CoreStatus> = _status.asStateFlow()
 
     private val mihomoDir = File(appContext.filesDir, "mihomo")
-    private val runtimeYamlFile = File(mihomoDir, "runtime.yaml")
+    private val legacyRuntimeYamlFile = File(mihomoDir, "runtime.yaml")
 
     @Volatile
     private var coreInitialized = false
 
+    @Volatile
+    private var lastTrimElapsedMs = 0L
+
+    private var protectorOwner: Any? = null
+    private var protectFdFn: ((Int) -> Boolean)? = null
+    private var protectSocketFn: ((Socket) -> Boolean)? = null
+    private var networkProviderOwner: Any? = null
+    private var physicalNetworkProvider: (() -> Network?)? = null
+
     private var masterTunPfd: ParcelFileDescriptor? = null
     private var activeKernelParams: KernelTunParams? = null
     private var activeMixedPort: Int = 0
+    @Volatile
     private var systemDnsSnapshot: List<String> = emptyList()
     private var onServiceStopRequested: (() -> Unit)? = null
-    private var onCoreActivated: (suspend (String) -> Unit)? = null
+    private var onPreActivate: (suspend (String, Int) -> Unit)? = null
+
+    private val goSocketProtector = SocketProtector { fd ->
+        val fn = synchronized(protectorLock) { protectFdFn }
+        fn?.invoke(fd.toInt()) ?: true
+    }
 
     fun attachServiceStopHandler(handler: (() -> Unit)?) {
         onServiceStopRequested = handler
     }
 
-    fun attachPostStartHook(hook: (suspend (String) -> Unit)?) {
-        onCoreActivated = hook
+    fun attachPreActivateHook(hook: (suspend (profileId: String, controllerPort: Int) -> Unit)?) {
+        onPreActivate = hook
     }
 
-    fun updateNetworkObservations(dnsServers: List<String>, isPrivateDnsActive: Boolean) {
+    fun attachVpnProtector(
+        owner: Any,
+        protectFd: (Int) -> Boolean,
+        protectSocket: (Socket) -> Boolean
+    ) {
+        synchronized(protectorLock) {
+            protectorOwner = owner
+            protectFdFn = protectFd
+            protectSocketFn = protectSocket
+        }
+        Neoclashcore.setSocketProtector(goSocketProtector)
+    }
+
+    fun detachVpnProtector(owner: Any) {
+        val cleared = synchronized(protectorLock) {
+            if (protectorOwner !== owner) return@synchronized false
+            protectorOwner = null
+            protectFdFn = null
+            protectSocketFn = null
+            true
+        }
+        if (cleared && coreInitialized) {
+            runCatching { Neoclashcore.setSocketProtector(null) }
+        }
+    }
+
+    fun attachPhysicalNetworkProvider(owner: Any, provider: () -> Network?) {
+        synchronized(protectorLock) {
+            networkProviderOwner = owner
+            physicalNetworkProvider = provider
+        }
+    }
+
+    fun detachPhysicalNetworkProvider(owner: Any) {
+        synchronized(protectorLock) {
+            if (networkProviderOwner === owner) {
+                networkProviderOwner = null
+                physicalNetworkProvider = null
+            }
+        }
+    }
+
+    fun protectSocket(socket: Socket): Boolean {
+        val fn = synchronized(protectorLock) { protectSocketFn } ?: return true
+        return fn(socket)
+    }
+
+    fun currentPhysicalNetwork(): Network? {
+        val provider = synchronized(protectorLock) { physicalNetworkProvider }
+        return provider?.invoke()
+    }
+
+    fun onPhysicalNetworkChanged(dnsServers: List<String>, isPrivateDnsActive: Boolean) {
+        val dnsChanged = dnsServers != systemDnsSnapshot
         systemDnsSnapshot = dnsServers
         _status.update { it.copy(isPrivateDnsActive = isPrivateDnsActive) }
+        if (dnsChanged && _status.value.state == VpnState.ACTIVE) {
+            scope.launch {
+                if (preferences.currentSettings().appendSystemDns) {
+                    reload()
+                }
+            }
+        }
+    }
+
+    fun validateRawProfileYaml(rawYaml: String) {
+        // Skip validation while the core is unloaded so offline imports never wake libgojni.so.
+        if (!coreInitialized) return
+        val overrideJson = runCatching {
+            val cfg = UserSettings().toOverrideConfig(
+                controllerPort = 0,
+                controllerSecret = "",
+                systemDnsServers = systemDnsSnapshot,
+                mixedPort = 7890,
+                proxySecret = ""
+            )
+            json.encodeToString(cfg)
+        }.getOrDefault("{}")
+        Neoclashcore.validateConfigContent(rawYaml, overrideJson)
     }
 
     suspend fun startInService(
@@ -93,9 +189,9 @@ class CoreController(
         onActivated: (UserSettings) -> Unit,
         onFailureCleanup: () -> Unit
     ) = withContext(Dispatchers.IO) {
-        val startedProfileId = mutex.withLock {
+        val started = mutex.withLock {
             if (_status.value.state == VpnState.ACTIVE || _status.value.state == VpnState.STARTING) {
-                return@withLock null
+                return@withLock false
             }
             _status.update { it.copy(state = VpnState.STARTING, lastError = null) }
 
@@ -112,41 +208,38 @@ class CoreController(
 
                 val nextMixedPort = allocateLoopbackPort()
                 val overrideJson = buildOverrideJson(settings, reuseActivePort = false, mixedPort = nextMixedPort)
-                Neoclashcore.buildConfig(
-                    baseYaml.absolutePath,
-                    runtimeYamlFile.absolutePath,
-                    overrideJson
-                )
+                val stageId = Neoclashcore.stageConfig(baseYaml.absolutePath, overrideJson)
 
                 newMasterPfd = establishTun(settings)
                 val childFd = ParcelFileDescriptor.dup(newMasterPfd.fileDescriptor).detachFd()
-                val boundPort = Neoclashcore.applyTunConfig(
-                    runtimeYamlFile.absolutePath,
-                    childFd.toLong()
-                ).toInt()
+                val boundPort = Neoclashcore.applyStagedTunConfig(stageId, childFd.toLong()).toInt()
+                val actualMixedPort = Neoclashcore.getActiveMixedPort().toInt().takeIf { it > 0 } ?: nextMixedPort
 
                 masterTunPfd = newMasterPfd
-                activeMixedPort = nextMixedPort
+                activeMixedPort = actualMixedPort
                 activeKernelParams = settings.toKernelTunParams()
                 onActivated(settings)
+
+                // Replay pending offline selections and close stale early sockets before publishing ACTIVE.
+                runCatching { onPreActivate?.invoke(profile.id, boundPort) }
 
                 _status.value = CoreStatus(
                     state = VpnState.ACTIVE,
                     controllerPort = boundPort,
-                    mixedPort = nextMixedPort,
+                    mixedPort = actualMixedPort,
                     activeProfileId = profile.id,
                     activeProfileName = profile.name,
                     connectedSinceEpochMs = System.currentTimeMillis(),
                     isPrivateDnsActive = _status.value.isPrivateDnsActive,
                     lastError = null
                 )
-                profile.id
+                true
             } catch (t: Throwable) {
                 val safeMsg = sanitizeLogMessage(t.message ?: t.javaClass.simpleName)
                 Log.e("NeoClash", "Core startInService failed: $safeMsg")
                 runCatching { newMasterPfd?.close() }
                 runCatching { Neoclashcore.suspendCore() }
-                runCatching { runtimeYamlFile.delete() }
+                runCatching { legacyRuntimeYamlFile.delete() }
                 masterTunPfd = null
                 activeMixedPort = 0
                 activeKernelParams = null
@@ -155,12 +248,11 @@ class CoreController(
                     state = VpnState.STOPPED,
                     lastError = safeMsg
                 )
-                null
+                false
             }
         }
 
-        if (startedProfileId != null) {
-            runCatching { onCoreActivated?.invoke(startedProfileId) }
+        if (started) {
             maybeBackgroundRefreshStaleProfile()
         }
     }
@@ -169,10 +261,12 @@ class CoreController(
         establishTun: ((UserSettings) -> ParcelFileDescriptor)? = null,
         onTunRebuilt: ((UserSettings) -> Unit)? = null
     ): Unit = withContext(Dispatchers.IO) {
-        val reloadedProfileId = mutex.withLock {
+        mutex.withLock {
             val current = _status.value
-            if (current.state != VpnState.ACTIVE) return@withLock null
-            val currentMaster = masterTunPfd ?: return@withLock null
+            if (current.state != VpnState.ACTIVE) return@withLock
+            val currentMaster = masterTunPfd ?: return@withLock
+            var kernelMasterReplaced = false
+            var newMaster: ParcelFileDescriptor? = null
 
             try {
                 val settings = preferences.currentSettings()
@@ -183,70 +277,67 @@ class CoreController(
 
                 val targetMixedPort = if (activeMixedPort > 0) activeMixedPort else allocateLoopbackPort()
                 val overrideJson = buildOverrideJson(settings, reuseActivePort = true, mixedPort = targetMixedPort)
-                Neoclashcore.buildConfig(
-                    baseYaml.absolutePath,
-                    runtimeYamlFile.absolutePath,
-                    overrideJson
-                )
+                val stageId = Neoclashcore.stageConfig(baseYaml.absolutePath, overrideJson)
 
                 val nextKernel = settings.toKernelTunParams()
                 val kernelChanged = nextKernel != activeKernelParams
 
                 val boundPort = if (kernelChanged && establishTun != null) {
-                    val newMaster = establishTun(settings)
-                    try {
-                        val childFd = ParcelFileDescriptor.dup(newMaster.fileDescriptor).detachFd()
-                        val port = Neoclashcore.applyTunConfig(
-                            runtimeYamlFile.absolutePath,
-                            childFd.toLong()
-                        ).toInt()
-                        runCatching { currentMaster.close() }
-                        masterTunPfd = newMaster
-                        activeKernelParams = nextKernel
-                        onTunRebuilt?.invoke(settings)
-                        port
-                    } catch (t: Throwable) {
-                        runCatching { newMaster.close() }
-                        throw t
-                    }
+                    newMaster = establishTun(settings)
+                    // Once establish() succeeds, Android netd detaches the previous TUN interface immediately.
+                    kernelMasterReplaced = true
+                    val childFd = ParcelFileDescriptor.dup(newMaster.fileDescriptor).detachFd()
+                    val port = Neoclashcore.applyStagedTunConfig(stageId, childFd.toLong()).toInt()
+                    runCatching { currentMaster.close() }
+                    masterTunPfd = newMaster
+                    activeKernelParams = nextKernel
+                    onTunRebuilt?.invoke(settings)
+                    port
                 } else {
                     // Kernel TUN parameters unchanged: mint a fresh child FD from the existing masterPfd
                     // so mihomo can replace its listener without dropping tun0 or recreating VpnService.
                     val childFd = ParcelFileDescriptor.dup(currentMaster.fileDescriptor).detachFd()
-                    Neoclashcore.applyTunConfig(
-                        runtimeYamlFile.absolutePath,
-                        childFd.toLong()
-                    ).toInt()
+                    Neoclashcore.applyStagedTunConfig(stageId, childFd.toLong()).toInt()
                 }
 
-                activeMixedPort = targetMixedPort
+                val actualMixedPort = Neoclashcore.getActiveMixedPort().toInt().takeIf { it > 0 } ?: targetMixedPort
+                activeMixedPort = actualMixedPort
+
+                runCatching { onPreActivate?.invoke(profile.id, boundPort) }
+
                 _status.update {
                     it.copy(
                         controllerPort = boundPort,
-                        mixedPort = targetMixedPort,
+                        mixedPort = actualMixedPort,
                         activeProfileId = profile.id,
                         activeProfileName = profile.name,
                         lastError = null
                     )
                 }
-                profile.id
             } catch (t: Throwable) {
                 val safeMsg = sanitizeLogMessage(t.message ?: t.javaClass.simpleName)
                 Log.e("NeoClash", "Core reload failed: $safeMsg")
-                _status.update { it.copy(lastError = "热重载失败: $safeMsg") }
-                null
+                if (kernelMasterReplaced) {
+                    runCatching { newMaster?.close() }
+                    runCatching { currentMaster.close() }
+                    runCatching { Neoclashcore.suspendCore() }
+                    masterTunPfd = null
+                    activeMixedPort = 0
+                    activeKernelParams = null
+                    onServiceStopRequested?.invoke()
+                    _status.value = CoreStatus(state = VpnState.STOPPED, lastError = "重建隧道失败: $safeMsg")
+                } else {
+                    _status.update { it.copy(lastError = "热重载失败: $safeMsg") }
+                }
             }
-        }
-        if (reloadedProfileId != null) {
-            runCatching { onCoreActivated?.invoke(reloadedProfileId) }
         }
     }
 
-    // Switch mode via Go instead of PATCH /configs because mihomo enables embedMode on Android (HTTP 405).
-    suspend fun switchMode(mode: ProxyMode) = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            if (_status.value.state != VpnState.ACTIVE) return@withLock
-            Neoclashcore.setMode(mode.wireValue)
+    // Mode switching performs a zero-drop reload so DNS nameserver and policy stay aligned with the new mode.
+    suspend fun switchMode(mode: ProxyMode) {
+        preferences.setProxyMode(mode)
+        if (_status.value.state == VpnState.ACTIVE) {
+            reload()
         }
     }
 
@@ -272,7 +363,7 @@ class CoreController(
 
             runCatching { Neoclashcore.suspendCore() }
             runCatching { masterTunPfd?.close() }
-            runCatching { runtimeYamlFile.delete() }
+            runCatching { legacyRuntimeYamlFile.delete() }
             masterTunPfd = null
             activeMixedPort = 0
             activeKernelParams = null
@@ -283,19 +374,25 @@ class CoreController(
     }
 
     /**
-     * Releases Go heap pages only if the core has already been initialized, preventing memory-pressure
-     * callbacks while STOPPED from lazily loading libgojni.so into RAM.
+     * Releases Go heap pages only if initialized, debounced to prevent back-to-back STW GC spikes.
      */
     fun trimMemoryIfInitialized() {
         if (!coreInitialized) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastTrimElapsedMs < TRIM_DEBOUNCE_MS) return
+        lastTrimElapsedMs = now
         runCatching { Neoclashcore.freeMemory() }
     }
 
     private fun ensureCoreInitializedLocked() {
         if (coreInitialized) return
         mihomoDir.mkdirs()
+        runCatching { legacyRuntimeYamlFile.delete() }
         ensureCountryMmdbPresent()
         Neoclashcore.initCore(mihomoDir.absolutePath, 180L)
+        if (synchronized(protectorLock) { protectFdFn != null }) {
+            Neoclashcore.setSocketProtector(goSocketProtector)
+        }
         coreInitialized = true
     }
 
@@ -354,12 +451,15 @@ class CoreController(
             val settings = preferences.currentSettings()
             if (!settings.autoUpdateOnConnect) return@launch
             val profile = resolveActiveProfile(settings) ?: return@launch
+            // Never fall back to physical-network direct fetch silently on background updates
+            // so a rogue base station blocking proxy nodes cannot elicit plaintext DNS/SNI leaks.
             val updated = runCatching {
                 profileRepository.updateIfStale(
                     profileId = profile.id,
                     useLocalProxy = true,
                     mixedPort = _status.value.mixedPort,
-                    proxySecret = proxySecret
+                    proxySecret = proxySecret,
+                    allowDirectFallback = false
                 )
             }.getOrDefault(false)
             if (updated) {
@@ -375,6 +475,7 @@ class CoreController(
     }
 
     companion object {
+        private const val TRIM_DEBOUNCE_MS = 3000L
         private val urlTokenPattern = Regex("""(https?://[^/\s"']+)[^\s"']*""")
 
         fun sanitizeLogMessage(message: String?): String {

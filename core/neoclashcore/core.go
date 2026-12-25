@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,9 +13,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/component/auth"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -26,13 +29,21 @@ import (
 )
 
 const (
-	defaultGoGC          = 50
-	defaultMemLimitMB    = 180
-	controllerReadyLimit = 500 * time.Millisecond
+	defaultGoGC            = 50
+	defaultMemLimitMB      = 180
+	controllerReadyLimit   = 500 * time.Millisecond
 	postApplyScavengeDelay = 3 * time.Second
+	suspendFinalizerDelay  = 60 * time.Millisecond
 )
 
+// SocketProtector lets Android VpnService.protect(fd) exempt mihomo's outbound sockets
+// so Lockdown VPN mode ("block connections without VPN") works without self-loopback.
+type SocketProtector interface {
+	Protect(fd int) bool
+}
+
 type stagedParsedConfig struct {
+	id   int64
 	path string
 	hash [sha256.Size]byte
 	cfg  *config.Config
@@ -44,9 +55,12 @@ var (
 	coreMu           sync.Mutex
 	stageMu          sync.Mutex
 	secretMu         sync.RWMutex
+	protectorMu      sync.RWMutex
+	socketProtector  SocketProtector
 	memCtrlSecret    string
 	memProxySecret   string
 	stagedCfg        *stagedParsedConfig
+	stageSeq         atomic.Int64
 	running          atomic.Bool
 	applySeq         atomic.Uint64
 	scavengeTimer    *time.Timer
@@ -54,6 +68,62 @@ var (
 	activeSecret     string
 	controllerActive bool
 )
+
+func init() {
+	dialer.DefaultSocketHook = protectSocketHook
+}
+
+// SetSocketProtector installs or clears the Android VpnService.protect(fd) callback.
+func SetSocketProtector(p SocketProtector) {
+	protectorMu.Lock()
+	socketProtector = p
+	protectorMu.Unlock()
+}
+
+func getSocketProtector() SocketProtector {
+	protectorMu.RLock()
+	p := socketProtector
+	protectorMu.RUnlock()
+	return p
+}
+
+func protectSocketHook(network, address string, conn syscall.RawConn) error {
+	protector := getSocketProtector()
+	if protector == nil || isLoopbackAddr(address) {
+		return nil
+	}
+	var protectErr error
+	err := conn.Control(func(fd uintptr) {
+		if !protector.Protect(int(fd)) {
+			protectErr = errors.New("vpn socket protect failed")
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return protectErr
+}
+
+// Unspecified addresses (e.g. "", ":0", "0.0.0.0:0", "[::]:0") are outbound UDP PacketConns
+// and must still be protected; only literal loopback endpoints stay local.
+func isLoopbackAddr(address string) bool {
+	trimmed := strings.TrimSpace(address)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = trimmed
+	}
+	if host == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
 
 // InitCore configures process-wide mihomo paths and Go GC/memory limits idempotently.
 func InitCore(homeDir string, memLimitMB int64) error {
@@ -76,6 +146,74 @@ func InitCore(homeDir string, memLimitMB int64) error {
 	return initErr
 }
 
+// StageConfig patches and validates basePath purely in memory (zero runtime.yaml disk I/O),
+// returning a monotonic stage ID for single-use consumption by ApplyStagedTunConfig.
+func StageConfig(basePath string, overrideJson string) (int64, error) {
+	baseYAML, err := os.ReadFile(basePath)
+	if err != nil {
+		return 0, fmt.Errorf("read base yaml: %w", err)
+	}
+	opts, err := ParseOverrideOptions(overrideJson)
+	if err != nil {
+		return 0, err
+	}
+	if !opts.AllowGeoSite && hasLocalGeoSite() {
+		opts.AllowGeoSite = true
+	}
+	if !opts.AllowASN && hasLocalASN() {
+		opts.AllowASN = true
+	}
+	patched, err := PatchConfigBytes(baseYAML, opts)
+	if err != nil {
+		return 0, err
+	}
+	parsedCfg, err := executor.ParseWithBytes(patched)
+	if err != nil {
+		return 0, fmt.Errorf("mihomo config validation failed: %w", err)
+	}
+	setSessionSecrets(opts.ControllerSecret, opts.ProxySecret)
+	id := stageSeq.Add(1)
+	storeStagedConfig(id, "", [sha256.Size]byte{}, parsedCfg)
+	return id, nil
+}
+
+// ValidateConfigContent validates raw subscription YAML against the active override pipeline
+// without mutating session secrets or staged runtime state.
+func ValidateConfigContent(rawYaml string, overrideJson string) error {
+	opts, err := ParseOverrideOptions(overrideJson)
+	if err != nil {
+		return err
+	}
+	if !opts.AllowGeoSite && hasLocalGeoSite() {
+		opts.AllowGeoSite = true
+	}
+	if !opts.AllowASN && hasLocalASN() {
+		opts.AllowASN = true
+	}
+	patched, err := PatchConfigBytes([]byte(rawYaml), opts)
+	if err != nil {
+		return err
+	}
+	if _, err := executor.ParseWithBytes(patched); err != nil {
+		return fmt.Errorf("mihomo config validation failed: %w", err)
+	}
+	return nil
+}
+
+// ApplyStagedTunConfig consumes a memory-staged config by ID without touching disk.
+// If startup fails before mihomo takes ownership, detachedFd is closed here.
+func ApplyStagedTunConfig(stageId int64, detachedFd int) (int, error) {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+
+	cfg := takeStagedConfigByID(stageId)
+	if cfg == nil {
+		_ = closeRawFd(detachedFd)
+		return 0, fmt.Errorf("staged config %d not found or already consumed", stageId)
+	}
+	return applyParsedConfigLocked(cfg, detachedFd)
+}
+
 // BuildConfig runs the 4-stage YAML override pipeline, validates via mihomo parser, writes atomically,
 // and stages the parsed *config.Config for single-use consumption by ApplyTunConfig.
 func BuildConfig(basePath string, outPath string, overrideJson string) error {
@@ -90,6 +228,9 @@ func BuildConfig(basePath string, outPath string, overrideJson string) error {
 	setSessionSecrets(opts.ControllerSecret, opts.ProxySecret)
 	if !opts.AllowGeoSite && hasLocalGeoSite() {
 		opts.AllowGeoSite = true
+	}
+	if !opts.AllowASN && hasLocalASN() {
+		opts.AllowASN = true
 	}
 	patched, err := PatchConfigBytes(baseYAML, opts)
 	if err != nil {
@@ -111,7 +252,7 @@ func BuildConfig(basePath string, outPath string, overrideJson string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("commit runtime config: %w", err)
 	}
-	storeStagedConfig(outPath, sha256.Sum256(patched), parsedCfg)
+	storeStagedConfig(stageSeq.Add(1), outPath, sha256.Sum256(patched), parsedCfg)
 	return nil
 }
 
@@ -134,7 +275,10 @@ func ApplyTunConfig(runtimeYamlPath string, detachedFd int) (int, error) {
 			return 0, fmt.Errorf("parse runtime yaml: %w", err)
 		}
 	}
+	return applyParsedConfigLocked(cfg, detachedFd)
+}
 
+func applyParsedConfigLocked(cfg *config.Config, detachedFd int) (int, error) {
 	if detachedFd >= 0 {
 		cfg.General.Tun.Enable = true
 		cfg.General.Tun.FileDescriptor = detachedFd
@@ -166,37 +310,65 @@ func ApplyTunConfig(runtimeYamlPath string, detachedFd int) (int, error) {
 
 	executor.ApplyConfig(cfg, true)
 	if detachedFd >= 0 && !listener.GetTunConf().Enable {
-		_ = applyDormantConfig()
+		_ = enterDormantLocked()
 		return 0, errors.New("mihomo tun listener failed to start")
 	}
+
+	// Re-bind mixed-port on a fresh ephemeral loopback port if the chosen port raced before ApplyConfig.
+	if cfg.General.MixedPort > 0 && listener.GetPorts().MixedPort == 0 {
+		if retryPort, err := allocateLoopbackPort(); err == nil {
+			listener.ReCreateMixed(retryPort, tunnel.Tunnel)
+		}
+	}
+
 	running.Store(true)
 	schedulePostApplyScavengeLocked()
 	return port, nil
 }
 
-// SuspendCore drops the core into a zero-listener dormant state and returns freed heap pages to the OS.
-func SuspendCore() error {
-	coreMu.Lock()
-	defer coreMu.Unlock()
+// GetActiveMixedPort returns the loopback mixed-port currently bound by mihomo (0 if inactive).
+func GetActiveMixedPort() int {
+	return listener.GetPorts().MixedPort
+}
 
+func enterDormantLocked() error {
 	cancelPostApplyScavengeLocked()
 	clearStagedConfig()
-	setSessionSecrets("", "")
-	if err := applyDormantConfig(); err != nil {
-		return err
-	}
+	err := applyDormantConfig()
+	// Always clear running/controller flags so subsequent starts recreate the HTTP server after fallback.
 	running.Store(false)
 	activePort = 0
 	activeSecret = ""
 	controllerActive = false
+	return err
+}
 
+// SuspendCore drops the core into a zero-listener dormant state and returns freed heap pages to the OS.
+func SuspendCore() error {
+	coreMu.Lock()
+	setSessionSecrets("", "")
+	err := enterDormantLocked()
+	coreMu.Unlock()
+
+	// Two-pass GC lets dnsOverHTTPS finalizers and async gVisor teardown goroutines exit before
+	// returning dirty pages to Android prior to Cached Apps Freezer suspension.
+	runtime.GC()
+	time.Sleep(suspendFinalizerDelay)
 	runtime.GC()
 	debug.FreeOSMemory()
-	return nil
+	return err
 }
 
 // ResetConnections closes active proxy sessions and clears cached DNS entries after physical network switches.
 func ResetConnections() {
+	if !running.Load() {
+		return
+	}
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	if !running.Load() {
+		return
+	}
 	closeAllActiveConnections()
 	resolver.ClearCache()
 	resolver.ResetConnection()
@@ -309,6 +481,22 @@ func hasLocalGeoSite() bool {
 			filepath.Join(home, "GeoSite.dat"),
 		)
 	}
+	return anyNonEmptyFile(candidates)
+}
+
+func hasLocalASN() bool {
+	candidates := []string{C.Path.ASN()}
+	if home := C.Path.HomeDir(); home != "" {
+		candidates = append(
+			candidates,
+			filepath.Join(home, "ASN.mmdb"),
+			filepath.Join(home, "GeoLite2-ASN.mmdb"),
+		)
+	}
+	return anyNonEmptyFile(candidates)
+}
+
+func anyNonEmptyFile(candidates []string) bool {
 	for _, p := range candidates {
 		if p == "" {
 			continue
@@ -320,14 +508,34 @@ func hasLocalGeoSite() bool {
 	return false
 }
 
-func storeStagedConfig(path string, hash [sha256.Size]byte, cfg *config.Config) {
+func storeStagedConfig(id int64, path string, hash [sha256.Size]byte, cfg *config.Config) {
+	cleaned := ""
+	if path != "" {
+		cleaned = filepath.Clean(path)
+	}
 	stageMu.Lock()
 	stagedCfg = &stagedParsedConfig{
-		path: filepath.Clean(path),
+		id:   id,
+		path: cleaned,
 		hash: hash,
 		cfg:  cfg,
 	}
 	stageMu.Unlock()
+}
+
+func takeStagedConfigByID(id int64) *config.Config {
+	stageMu.Lock()
+	defer stageMu.Unlock()
+	if stagedCfg == nil {
+		return nil
+	}
+	candidate := stagedCfg
+	// Always consume or clear so stale parsed trees never remain pinned in memory.
+	stagedCfg = nil
+	if candidate.id == id {
+		return candidate.cfg
+	}
+	return nil
 }
 
 func takeStagedConfig(path string, hash [sha256.Size]byte) *config.Config {
@@ -339,7 +547,7 @@ func takeStagedConfig(path string, hash [sha256.Size]byte) *config.Config {
 	candidate := stagedCfg
 	// Always consume or clear so stale parsed trees never remain pinned in memory.
 	stagedCfg = nil
-	if candidate.path == filepath.Clean(path) && candidate.hash == hash {
+	if candidate.path != "" && candidate.path == filepath.Clean(path) && candidate.hash == hash {
 		return candidate.cfg
 	}
 	return nil

@@ -7,6 +7,7 @@ import com.neoclash.data.AppListRepository
 import com.neoclash.data.AppPreferences
 import com.neoclash.data.ProfileRepository
 import com.neoclash.data.ProxySnapshotStore
+import com.neoclash.go.neoclashcore.Neoclashcore
 import com.neoclash.service.AutomationReceiver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,10 +53,18 @@ class NeoClashApp : Application() {
     override fun onCreate() {
         super.onCreate()
         preferences = AppPreferences(this)
-        profileRepository = ProfileRepository(this, baseHttpClient = sharedHttpClient)
+        lateinit var controllerRef: CoreController
+        profileRepository = ProfileRepository(
+            context = this,
+            baseHttpClient = sharedHttpClient,
+            directSocketProtector = { socket -> controllerRef.protectSocket(socket) },
+            physicalNetworkProvider = { controllerRef.currentPhysicalNetwork() },
+            coreValidator = { yaml -> controllerRef.validateRawProfileYaml(yaml) }
+        )
         appListRepository = AppListRepository(this)
         proxySnapshotStore = ProxySnapshotStore(this)
-        coreController = CoreController(this, preferences, profileRepository)
+        controllerRef = CoreController(this, preferences, profileRepository)
+        coreController = controllerRef
         apiClient = MihomoApiClient(
             portProvider = { coreController.status.value.controllerPort },
             secret = coreController.controllerSecret,
@@ -66,17 +75,24 @@ class NeoClashApp : Application() {
             preferences.settingsFlow
                 .map { it.externalBroadcastEnabled }
                 .distinctUntilChanged()
-                .collect { enabled -> AutomationReceiver.isBroadcastGateOpen = enabled }
+                .collect { enabled -> AutomationReceiver.broadcastGateState = enabled }
         }
-        // Replay any offline node pre-selections immediately after mihomo becomes ACTIVE
-        // and refresh the cached snapshot for future offline browsing.
-        coreController.attachPostStartHook { profileId ->
-            val pending = proxySnapshotStore.consumePendingSelections(profileId)
+        // Replay offline node pre-selections before publishing ACTIVE so early sockets cannot stay on stale nodes.
+        coreController.attachPreActivateHook { profileId, controllerPort ->
+            val pending = proxySnapshotStore.peekPendingSelections(profileId)
+            val succeededGroups = HashSet<String>()
             for ((groupName, nodeName) in pending) {
-                runCatching { apiClient.selectProxy(groupName, nodeName) }
+                val ok = runCatching {
+                    apiClient.selectProxy(groupName, nodeName, portOverride = controllerPort)
+                    Neoclashcore.closeStaleGroupConnections(groupName, nodeName)
+                }.isSuccess
+                if (ok) succeededGroups += groupName
+            }
+            if (succeededGroups.isNotEmpty()) {
+                proxySnapshotStore.removePendingSelections(profileId, succeededGroups)
             }
             runCatching {
-                val fullSnapshot = apiClient.fetchProxies(includeGlobal = true)
+                val fullSnapshot = apiClient.fetchProxies(includeGlobal = true, portOverride = controllerPort)
                 proxySnapshotStore.saveLiveSnapshot(profileId, fullSnapshot)
             }
         }
@@ -85,7 +101,7 @@ class NeoClashApp : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
             // Closing idle TLS sockets writes close_notify synchronously, causing NetworkOnMainThreadException on main.
             appScope.launch {
                 sharedHttpClient.connectionPool.evictAll()

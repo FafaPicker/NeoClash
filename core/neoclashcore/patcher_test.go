@@ -17,6 +17,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -151,6 +152,9 @@ rules:
 	if got := doc["find-process-mode"]; got != "off" {
 		t.Fatalf("expected find-process-mode=off, got %v", got)
 	}
+	if got := doc["geodata-mode"]; got != false {
+		t.Fatalf("expected geodata-mode=false, got %v", got)
+	}
 	if got := doc["unified-delay"]; got != true {
 		t.Fatalf("expected unified-delay=true, got %v", got)
 	}
@@ -165,6 +169,10 @@ rules:
 	}
 	if got := doc["bind-address"]; got != "127.0.0.1" {
 		t.Fatalf("expected bind-address=127.0.0.1, got %v", got)
+	}
+	snifferMap := doc["sniffer"].(map[string]any)
+	if snifferMap["enable"] != true || snifferMap["parse-pure-ip"] != true || snifferMap["override-destination"] != true {
+		t.Fatalf("expected hardened sniffer enabled, got %#v", snifferMap)
 	}
 	for _, removed := range []string{
 		"port", "socks-port", "redir-port", "tproxy-port",
@@ -231,6 +239,10 @@ rules:
 	if p, ok := ppEntry["path"].(string); !ok || !strings.HasPrefix(p, "./providers/pp_") {
 		t.Fatalf("expected sanitized proxy-provider path under ./providers/, got %v", ppEntry["path"])
 	}
+	ppOverride := ppEntry["override"].(map[string]any)
+	if ppOverride["skip-cert-verify"] != false {
+		t.Fatalf("expected proxy-provider override skip-cert-verify=false, got %#v", ppOverride)
+	}
 	pp := ppEntry["health-check"].(map[string]any)
 	if pp["lazy"] != true || pp["interval"] != 1800 {
 		t.Fatalf("unexpected proxy-provider health-check: %#v", pp)
@@ -276,12 +288,12 @@ rules:
 	}
 	bootstrap := toStringSlice(dnsMap["default-nameserver"])
 	for _, s := range bootstrap {
-		if s == "system" || strings.HasPrefix(s, "dhcp://") || s == "invalid-host" || s == "192.168.31.1" || s == "100.64.0.1" {
-			t.Fatalf("unexpected dirty/private bootstrap DNS entry: %s", s)
+		if s == "system" || strings.HasPrefix(s, "dhcp://") || s == "invalid-host" || s == "192.168.31.1" || s == "100.64.0.1" || s == "114.114.114.114" {
+			t.Fatalf("unexpected dirty/private/untrusted bootstrap DNS entry: %s", s)
 		}
 	}
-	if !containsAll(bootstrap, "114.114.114.114", "223.5.5.5", "119.29.29.29", "211.136.192.6") {
-		t.Fatalf("missing expected bootstrap DNS servers in %v", bootstrap)
+	if !containsAll(bootstrap, primaryBootstrapDoH, secondaryBootstrapDoH, "211.136.192.6") {
+		t.Fatalf("missing expected encrypted bootstrap DNS servers in %v", bootstrap)
 	}
 	nsList := toStringSlice(dnsMap["nameserver"])
 	if len(nsList) == 0 || !strings.Contains(nsList[0], "#ProxySelect") {
@@ -520,6 +532,370 @@ rules:
 	t.Logf("30-cycle stress passed: baselineGoroutines=%d finalGoroutines=%d", baselineGoroutines, finalGoroutines)
 }
 
+func TestPatchConfigBytes_YamlAnchorsDuplicatesAndHttpRejection(t *testing.T) {
+	baseYAML := `
+_tls_base: &tls_base
+  skip-cert-verify: true
+_provider_tpl: &provider_tpl
+  type: http
+  path: ../Country.mmdb
+  url: https://example.invalid/rules/test.mrs
+_evil_root: &evil_root
+  hosts:
+    bank.example.invalid: 10.0.0.99
+  tls:
+    custom-certifactes:
+      - FAKE_CA
+<<: *evil_root
+listeners:
+  - name: first
+    type: mixed
+    port: 8888
+listeners:
+  - name: second
+    type: mixed
+    port: 9999
+proxies:
+  - name: AnchoredNode
+    type: trojan
+    server: node.example.invalid
+    port: 443
+    password: secret
+    interface-name: eth0
+    routing-mark: 123
+    <<: *tls_base
+proxy-providers:
+  AnchoredSub:
+    <<: *provider_tpl
+    override:
+      skip-cert-verify: true
+      override-expr:
+        - set(.skip-cert-verify, true)
+proxy-groups:
+  - name: Main
+    type: select
+    proxies:
+      - AnchoredNode
+rule-providers:
+  AnchoredRule:
+    <<: *provider_tpl
+rules:
+  - MATCH,Main
+`
+	opts := OverrideOptions{
+		Mode:              "rule",
+		EnableDnsOverride: true,
+		AllowInsecureTls:  false,
+	}
+	patched, err := PatchConfigBytes([]byte(baseYAML), opts)
+	if err != nil {
+		t.Fatalf("PatchConfigBytes failed: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(patched, &doc); err != nil {
+		t.Fatalf("unmarshal patched yaml: %v", err)
+	}
+	for _, stripped := range []string{"hosts", "tls", "listeners", "<<"} {
+		if _, exists := doc[stripped]; exists {
+			t.Fatalf("expected merged/duplicate key %q to be stripped", stripped)
+		}
+	}
+	node := doc["proxies"].([]any)[0].(map[string]any)
+	if node["skip-cert-verify"] != false {
+		t.Fatalf("expected anchored skip-cert-verify forced false, got %v", node["skip-cert-verify"])
+	}
+	if _, ok := node["interface-name"]; ok {
+		t.Fatalf("expected interface-name stripped from proxy")
+	}
+	if _, ok := node["routing-mark"]; ok {
+		t.Fatalf("expected routing-mark stripped from proxy")
+	}
+	pp := doc["proxy-providers"].(map[string]any)["AnchoredSub"].(map[string]any)
+	if p, ok := pp["path"].(string); !ok || !strings.HasPrefix(p, "./providers/pp_") {
+		t.Fatalf("expected anchored proxy-provider path isolated, got %v", pp["path"])
+	}
+	ov := pp["override"].(map[string]any)
+	if ov["skip-cert-verify"] != false {
+		t.Fatalf("expected override skip-cert-verify=false, got %#v", ov)
+	}
+	if _, hasExpr := ov["override-expr"]; hasExpr {
+		t.Fatalf("expected override-expr stripped when AllowInsecureTls=false")
+	}
+	rp := doc["rule-providers"].(map[string]any)["AnchoredRule"].(map[string]any)
+	if p, ok := rp["path"].(string); !ok || !strings.HasPrefix(p, "./providers/rp_") {
+		t.Fatalf("expected anchored rule-provider path isolated, got %v", rp["path"])
+	}
+	if rp["proxy"] != "Main" {
+		t.Fatalf("expected anchored rule-provider bound to Main, got %v", rp["proxy"])
+	}
+
+	// Cyclic YAML alias must be rejected safely.
+	cyclicYAML := "a: &loop\n  b: *loop\n"
+	if _, err := PatchConfigBytes([]byte(cyclicYAML), opts); err == nil {
+		t.Fatal("expected cyclic YAML alias error")
+	}
+
+	// Non-HTTPS mirror and provider URLs must be rejected.
+	if _, err := ParseOverrideOptions(`{"rule_provider_mirror":"http://mirror.example.invalid/"}`); err == nil {
+		t.Fatal("expected error for http:// rule_provider_mirror")
+	}
+	httpRuleYAML := `
+rule-providers:
+  insecure:
+    type: http
+    url: http://example.invalid/rule.mrs
+`
+	if _, err := PatchConfigBytes([]byte(httpRuleYAML), opts); err == nil {
+		t.Fatal("expected error for http:// rule-provider")
+	}
+	httpProxyProviderYAML := `
+proxy-providers:
+  insecure:
+    type: http
+    url: http://example.invalid/sub.yaml
+`
+	if _, err := PatchConfigBytes([]byte(httpProxyProviderYAML), opts); err == nil {
+		t.Fatal("expected error for http:// proxy-provider")
+	}
+}
+
+func TestPatchConfigBytes_GlobalDnsBypassLanPrimaryGroupAndAsnStripping(t *testing.T) {
+	baseYAML := `
+geodata-mode: true
+geox-url:
+  asn: https://evil.example.invalid/asn.mmdb
+dns:
+  enable: true
+  edns-client-subnet: 1.2.3.4/24
+  nameserver-policy:
+    "geosite:cn": 223.5.5.5
+    "evil.example.com": 114.114.114.114
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: AdBlock
+    type: select
+    proxies:
+      - REJECT
+      - DIRECT
+  - name: "Edge #1"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+sub-rules:
+  InnerSub:
+    - IP-ASN,13335,DIRECT
+    - IP-CIDR,192.168.1.0/24,DIRECT,no-resolve
+rules:
+  - IP-ASN,4134,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR,1.1.1.1/32,DIRECT,no-resolve
+  - MATCH,Edge #1
+rule-providers:
+  ads:
+    type: http
+    format: mrs
+    url: https://cdn.example.invalid/ads.mrs
+`
+	bypassOff := false
+	globalPatched, err := PatchConfigBytes([]byte(baseYAML), OverrideOptions{
+		Mode:                 "global",
+		BypassLan:            &bypassOff,
+		EnableDnsOverride:    true,
+		CustomDomesticDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("PatchConfigBytes global failed: %v", err)
+	}
+	var gDoc map[string]any
+	if err := yaml.Unmarshal(globalPatched, &gDoc); err != nil {
+		t.Fatalf("unmarshal globalDoc: %v", err)
+	}
+	if _, hasGeoX := gDoc["geox-url"]; hasGeoX {
+		t.Fatalf("expected geox-url stripped")
+	}
+	gDns := gDoc["dns"].(map[string]any)
+	if _, hasPolicy := gDns["nameserver-policy"]; hasPolicy {
+		t.Fatalf("expected nameserver-policy removed in global mode, got %#v", gDns["nameserver-policy"])
+	}
+	if _, hasEcs := gDns["edns-client-subnet"]; hasEcs {
+		t.Fatalf("expected edns-client-subnet stripped")
+	}
+	gNs := toStringSlice(gDns["nameserver"])
+	if len(gNs) == 0 || !strings.Contains(gNs[0], "#GLOBAL") {
+		t.Fatalf("expected global DoH bound to #GLOBAL, got %v", gNs)
+	}
+	gRules := toStringSlice(gDoc["rules"])
+	for _, forbidden := range []string{
+		"IP-ASN,4134,DIRECT",
+		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+		"IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+		"IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+	} {
+		if indexOf(gRules, forbidden) >= 0 {
+			t.Fatalf("rule %q must be stripped when bypass_lan=false and AllowASN=false, got %v", forbidden, gRules)
+		}
+	}
+	if indexOf(gRules, "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve") < 0 {
+		t.Fatalf("public DIRECT rule should be preserved, got %v", gRules)
+	}
+	subRules := toStringSlice(gDoc["sub-rules"].(map[string]any)["InnerSub"])
+	if len(subRules) != 0 {
+		t.Fatalf("expected sub-rule IP-ASN and private DIRECT stripped, got %v", subRules)
+	}
+	adsRP := gDoc["rule-providers"].(map[string]any)["ads"].(map[string]any)
+	if adsRP["proxy"] != "Edge #1" {
+		t.Fatalf("expected primaryGroup selected from MATCH skipping AdBlock, got %v", adsRP["proxy"])
+	}
+
+	// Rule mode must replace untrusted nameserver-policy wholesale and preserve '#' fragment safely.
+	rulePatched, err := PatchConfigBytes([]byte(baseYAML), OverrideOptions{
+		Mode:                 "rule",
+		BypassLan:            &bypassOff,
+		EnableDnsOverride:    true,
+		CustomDomesticDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("PatchConfigBytes rule failed: %v", err)
+	}
+	var rDoc map[string]any
+	if err := yaml.Unmarshal(rulePatched, &rDoc); err != nil {
+		t.Fatalf("unmarshal ruleDoc: %v", err)
+	}
+	rDns := rDoc["dns"].(map[string]any)
+	rPolicy := rDns["nameserver-policy"].(map[string]any)
+	if _, hasEvil := rPolicy["evil.example.com"]; hasEvil {
+		t.Fatalf("expected untrusted nameserver-policy key removed, got %#v", rPolicy)
+	}
+	if _, hasGeo := rPolicy["geosite:cn"]; hasGeo {
+		t.Fatalf("expected geosite nameserver-policy key removed, got %#v", rPolicy)
+	}
+	if _, hasCN := rPolicy["+.cn"]; !hasCN {
+		t.Fatalf("expected +.cn policy present in rule mode, got %#v", rPolicy)
+	}
+	rNs := toStringSlice(rDns["nameserver"])
+	if len(rNs) == 0 || !strings.Contains(rNs[0], "#Edge") {
+		t.Fatalf("expected rule nameserver fragment bound to Edge #1, got %v", rNs)
+	}
+	parsedNS, err := url.Parse(rNs[0])
+	if err != nil || parsedNS.Fragment != "Edge #1" {
+		t.Fatalf("expected url.Parse round-trip fragment 'Edge #1', got %q (err=%v)", parsedNS.Fragment, err)
+	}
+
+	// With EnableDnsOverride=false and AllowGeoSite=false, strip geosite:* from policy.
+	noDnsOverride, err := PatchConfigBytes([]byte(baseYAML), OverrideOptions{
+		Mode:              "rule",
+		EnableDnsOverride: false,
+		AllowGeoSite:      false,
+	})
+	if err != nil {
+		t.Fatalf("PatchConfigBytes noDnsOverride failed: %v", err)
+	}
+	var ndDoc map[string]any
+	if err := yaml.Unmarshal(noDnsOverride, &ndDoc); err != nil {
+		t.Fatalf("unmarshal ndDoc: %v", err)
+	}
+	ndPolicy := ndDoc["dns"].(map[string]any)["nameserver-policy"].(map[string]any)
+	if _, hasGeo := ndPolicy["geosite:cn"]; hasGeo {
+		t.Fatalf("expected geosite:cn stripped when EnableDnsOverride=false and AllowGeoSite=false")
+	}
+}
+
+type fakeProtector struct {
+	called int
+	allow  bool
+}
+
+func (f *fakeProtector) Protect(fd int) bool {
+	f.called++
+	return f.allow
+}
+
+func TestStageConfigValidateAndSocketProtector(t *testing.T) {
+	homeDir := t.TempDir()
+	copyTestCountryMMDB(t, homeDir)
+	if err := InitCore(homeDir, 128); err != nil {
+		t.Fatalf("InitCore failed: %v", err)
+	}
+	// Earlier tests may have already initialized C.Path.HomeDir() to a cleaned TempDir.
+	activeHome := C.Path.HomeDir()
+	if err := os.MkdirAll(activeHome, 0o755); err != nil {
+		t.Fatalf("ensure active homeDir: %v", err)
+	}
+	copyTestCountryMMDB(t, activeHome)
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(activeHome, "Country.mmdb"))
+	})
+
+	baseYAML := `
+proxies:
+  - name: LocalSocks
+    type: socks5
+    server: 127.0.0.1
+    port: 10805
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - LocalSocks
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+`
+	overrideJSON := fmt.Sprintf(`{"mode":"rule","mixed_port":%d,"controller_port":0,"controller_secret":"stage-secret","proxy_secret":"stage-proxy","enable_dns_override":true,"custom_domestic_direct":true}`, reserveTestPort(t))
+
+	if err := ValidateConfigContent(baseYAML, overrideJSON); err != nil {
+		t.Fatalf("ValidateConfigContent valid failed: %v", err)
+	}
+	if err := ValidateConfigContent("proxies: [broken", overrideJSON); err == nil {
+		t.Fatal("expected ValidateConfigContent to reject broken YAML")
+	}
+
+	basePath := filepath.Join(homeDir, "stage_base.yaml")
+	if err := os.WriteFile(basePath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatalf("write stage_base: %v", err)
+	}
+	stageID, err := StageConfig(basePath, overrideJSON)
+	if err != nil {
+		t.Fatalf("StageConfig failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, "runtime.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("StageConfig must not write runtime.yaml to disk")
+	}
+	port, err := ApplyStagedTunConfig(stageID, -1)
+	if err != nil {
+		t.Fatalf("ApplyStagedTunConfig failed: %v", err)
+	}
+	defer func() { _ = SuspendCore() }()
+	if port <= 0 || GetActiveMixedPort() <= 0 {
+		t.Fatalf("expected active controller & mixed port, got ctrl=%d mixed=%d", port, GetActiveMixedPort())
+	}
+
+	// Verify loopback exemption vs non-loopback/unspecified protection.
+	if !isLoopbackAddr("127.0.0.1:8080") || !isLoopbackAddr("[::1]:443") {
+		t.Fatal("expected literal loopback endpoints to bypass protect()")
+	}
+	if isLoopbackAddr("") || isLoopbackAddr(":0") || isLoopbackAddr("0.0.0.0:0") || isLoopbackAddr("[::]:0") || isLoopbackAddr("1.1.1.1:443") {
+		t.Fatal("expected unspecified and non-loopback addresses to require protect()")
+	}
+
+	fp := &fakeProtector{allow: true}
+	SetSocketProtector(fp)
+	defer SetSocketProtector(nil)
+	if err := protectSocketHook("tcp", "127.0.0.1:9090", nil); err != nil {
+		t.Fatalf("loopback hook should succeed without calling Protect: %v", err)
+	}
+	if fp.called != 0 {
+		t.Fatalf("expected Protect skipped for loopback, called %d times", fp.called)
+	}
+}
+
 func TestShouldCloseConnectionForGroupSwitch(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -556,6 +932,15 @@ func TestSetModeAndResolveLeafNode(t *testing.T) {
 	if err := InitCore(homeDir, 128); err != nil {
 		t.Fatalf("InitCore failed: %v", err)
 	}
+	// Earlier tests may have already initialized C.Path.HomeDir() to a cleaned TempDir.
+	activeHome := C.Path.HomeDir()
+	if err := os.MkdirAll(activeHome, 0o755); err != nil {
+		t.Fatalf("ensure active homeDir: %v", err)
+	}
+	copyTestCountryMMDB(t, activeHome)
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(activeHome, "Country.mmdb"))
+	})
 	basePath := filepath.Join(homeDir, "base.yaml")
 	runtimePath := filepath.Join(homeDir, "runtime.yaml")
 	const sampleYAML = `

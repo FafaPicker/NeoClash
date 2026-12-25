@@ -45,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,12 +60,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neoclash.NeoClashApp
 import com.neoclash.core.VpnState
 import com.neoclash.data.BackupManager
 import com.neoclash.data.PerAppMode
 import com.neoclash.data.ProfileRepository
+import com.neoclash.data.ProxyFetchFailedException
 import com.neoclash.data.TunStack
 import com.neoclash.data.UserSettings
 import com.neoclash.service.NeoVpnService
@@ -94,17 +99,36 @@ fun ProfilesScreen(
         value = if (activeProfile == null) {
             0
         } else {
-            withContext(Dispatchers.IO) {
-                ProfileRepository.countInsecureTlsNodesInFile(app.profileRepository.getYamlFile(activeProfile.id))
-            }
+            app.profileRepository.resolveInsecureNodeCount(activeProfile)
         }
     }
 
+    data class DirectFallbackRequest(
+        val name: String,
+        val url: String,
+        val existingId: String?,
+        val isActive: Boolean,
+        val activateOnSave: Boolean
+    )
+
+    val lifecycleOwner = LocalLifecycleOwner.current
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var busyMessage by remember { mutableStateOf<String?>(null) }
     val isBusy = busyMessage != null
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var vpnNotifVisible by remember { mutableStateOf(isVpnNotificationVisible(context)) }
+    var pendingDirectFallback by remember { mutableStateOf<DirectFallbackRequest?>(null) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryExempt = isIgnoringBatteryOptimizations(context)
+                vpnNotifVisible = isVpnNotificationVisible(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var showAddUrlDialog by remember { mutableStateOf(false) }
     var showImportYamlDialog by remember { mutableStateOf(false) }
     var showRulesDialog by remember { mutableStateOf(false) }
@@ -233,6 +257,42 @@ fun ProfilesScreen(
         }
     }
 
+    suspend fun fetchProfileWithConsent(
+        req: DirectFallbackRequest,
+        allowDirectFallback: Boolean
+    ) {
+        busyMessage = if (req.existingId != null) "正在更新「${req.name}」..." else "正在拉取订阅配置..."
+        try {
+            val saved = app.profileRepository.fetchAndSaveProfile(
+                name = req.name,
+                url = req.url,
+                existingId = req.existingId,
+                useLocalProxy = coreStatus.state == VpnState.ACTIVE,
+                mixedPort = coreStatus.mixedPort,
+                proxySecret = app.coreController.proxySecret,
+                allowDirectFallback = allowDirectFallback
+            )
+            if (req.activateOnSave) {
+                app.preferences.setActiveProfileId(saved.id)
+                reloadIfActive()
+                statusBanner = "已添加并激活「${saved.name}」"
+            } else {
+                if (req.isActive && coreStatus.state == VpnState.ACTIVE) {
+                    reloadIfActive()
+                } else {
+                    app.proxySnapshotStore.clearProfileCache(saved.id)
+                }
+                statusBanner = "已更新「${saved.name}」"
+            }
+        } catch (_: ProxyFetchFailedException) {
+            pendingDirectFallback = req
+        } catch (t: Throwable) {
+            statusBanner = t.message
+        } finally {
+            busyMessage = null
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -322,24 +382,16 @@ fun ProfilesScreen(
                                         enabled = !isBusy,
                                         onClick = {
                                             scope.launch {
-                                                busyMessage = "正在更新「${profile.name}」..."
-                                                runCatching {
-                                                    app.profileRepository.fetchAndSaveProfile(
+                                                fetchProfileWithConsent(
+                                                    DirectFallbackRequest(
                                                         name = profile.name,
                                                         url = profile.url,
                                                         existingId = profile.id,
-                                                        useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                                                        mixedPort = coreStatus.mixedPort,
-                                                        proxySecret = app.coreController.proxySecret
-                                                    )
-                                                    if (isActive && coreStatus.state == VpnState.ACTIVE) {
-                                                        reloadIfActive()
-                                                    } else {
-                                                        app.proxySnapshotStore.clearProfileCache(profile.id)
-                                                    }
-                                                    statusBanner = "已更新「${profile.name}」"
-                                                }.onFailure { statusBanner = it.message }
-                                                busyMessage = null
+                                                        isActive = isActive,
+                                                        activateOnSave = false
+                                                    ),
+                                                    allowDirectFallback = false
+                                                )
                                             }
                                         }
                                     ) { Text("更新") }
@@ -577,7 +629,7 @@ fun ProfilesScreen(
                     }) { Text("设为不受限制") }
                 }
                 Text(
-                    "One UI 模式和日常程序：如果「Wi-Fi 已连接 家庭网络」→ 那么「打开应用或执行操作：NeoClash · 断开代理」，并开启「日常程序结束时撤消操作」。",
+                    "One UI 模式和日常程序：如果「Wi-Fi 已连接 家庭网络」→ 那么「打开应用或执行操作：NeoClash · 断开代理」，并开启「日常程序结束时撤消操作」。已通过 VpnService.protect(fd) 兼容系统「始终开启的 VPN + 阻止未通过 VPN 的连接」模式。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -660,21 +712,39 @@ fun ProfilesScreen(
             onConfirm = { name, url ->
                 showAddUrlDialog = false
                 scope.launch {
-                    busyMessage = "正在拉取订阅配置..."
-                    runCatching {
-                        val saved = app.profileRepository.fetchAndSaveProfile(
+                    fetchProfileWithConsent(
+                        DirectFallbackRequest(
                             name = name,
                             url = url,
-                            useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                            mixedPort = coreStatus.mixedPort,
-                            proxySecret = app.coreController.proxySecret
-                        )
-                        app.preferences.setActiveProfileId(saved.id)
-                        reloadIfActive()
-                        statusBanner = "已添加并激活「${saved.name}」"
-                    }.onFailure { statusBanner = it.message }
-                    busyMessage = null
+                            existingId = null,
+                            isActive = false,
+                            activateOnSave = true
+                        ),
+                        allowDirectFallback = false
+                    )
                 }
+            }
+        )
+    }
+
+    pendingDirectFallback?.let { req ->
+        AlertDialog(
+            onDismissRequest = { pendingDirectFallback = null },
+            title = { Text("代理拉取订阅失败") },
+            text = {
+                Text(
+                    "通过当前代理节点拉取订阅失败。若改走物理网络直连，将向当前基站 / Wi-Fi 暴露订阅域名的 DNS 与 TLS SNI（路径与内容仍受 HTTPS 加密保护）。是否继续直连重试？",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDirectFallback = null
+                    scope.launch { fetchProfileWithConsent(req, allowDirectFallback = true) }
+                }) { Text("直连重试") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDirectFallback = null }) { Text("取消") }
             }
         )
     }
@@ -977,6 +1047,8 @@ private fun PrependRulesDialog(
 ) {
     var rulesText by remember { mutableStateOf(initialRules.joinToString("\n")) }
     var mirror by remember { mutableStateOf(initialMirror) }
+    val mirrorTrimmed = mirror.trim()
+    val mirrorValid = mirrorTrimmed.isEmpty() || mirrorTrimmed.startsWith("https://", ignoreCase = true)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -995,17 +1067,26 @@ private fun PrependRulesDialog(
                 OutlinedTextField(
                     value = mirror,
                     onValueChange = { mirror = it },
-                    label = { Text("RuleProvider GitHub 镜像前缀（可选）") },
+                    label = { Text("RuleProvider GitHub 镜像前缀（可选，仅 https://）") },
+                    isError = !mirrorValid,
+                    supportingText = if (!mirrorValid) {
+                        { Text("镜像前缀必须使用 https://") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val list = rulesText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                onSave(list, mirror)
-            }) { Text("保存") }
+            TextButton(
+                enabled = mirrorValid,
+                onClick = {
+                    val list = rulesText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                    onSave(list, mirrorTrimmed)
+                }
+            ) { Text("保存") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

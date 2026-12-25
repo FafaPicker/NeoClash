@@ -18,8 +18,9 @@ class AutomationReceiver : BroadcastReceiver() {
         if (action != ACTION_CONNECT && action != ACTION_DISCONNECT && action != ACTION_RELOAD) {
             return
         }
-        // Short-circuit synchronously before goAsync/IO when external broadcasts are disabled.
-        if (!isBroadcastGateOpen) {
+        // Short-circuit synchronously only after DataStore explicitly confirmed broadcasts are disabled;
+        // null means cold-start load is still in flight so we fall through to goAsync().
+        if (shouldShortCircuitSynchronously(broadcastGateState)) {
             return
         }
 
@@ -30,6 +31,7 @@ class AutomationReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val settings = app.preferences.currentSettings()
+                broadcastGateState = settings.externalBroadcastEnabled
                 if (!isAuthorized(settings.externalBroadcastEnabled, settings.externalBroadcastToken, providedToken)) {
                     return@launch
                 }
@@ -63,7 +65,9 @@ class AutomationReceiver : BroadcastReceiver() {
         const val EXTRA_TOKEN = "token"
 
         @Volatile
-        var isBroadcastGateOpen: Boolean = false
+        var broadcastGateState: Boolean? = null
+
+        fun shouldShortCircuitSynchronously(gateState: Boolean?): Boolean = gateState == false
 
         fun isAuthorized(enabled: Boolean, expectedToken: String, providedToken: String?): Boolean {
             if (!enabled || expectedToken.isBlank() || providedToken.isNullOrBlank()) {

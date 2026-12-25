@@ -383,14 +383,17 @@ fun ProxiesScreen(
                         runCatchingNonCancellation {
                             val delays = app.apiClient.testGroupDelay(currentGroup.name)
                             if (delays.isNotEmpty()) {
+                                val groupNames = sessionVm.proxiesSnapshot.groups.mapTo(HashSet()) { it.name }
                                 val updatedNodes = sessionVm.proxiesSnapshot.nodesByName.toMutableMap()
-                                for ((nodeName, delayVal) in delays) {
-                                    val old = updatedNodes[nodeName]
-                                    if (old != null) {
-                                        updatedNodes[nodeName] = old.copy(delayMs = delayVal)
-                                    }
+                                for (member in currentGroup.all) {
+                                    if (member in groupNames) continue
+                                    val old = updatedNodes[member] ?: continue
+                                    updatedNodes[member] = old.copy(delayMs = delays[member] ?: 0)
                                 }
                                 sessionVm.proxiesSnapshot = sessionVm.proxiesSnapshot.copy(nodesByName = updatedNodes)
+                                if (!currentGroup.isSelectable) {
+                                    reloadProxies()
+                                }
                             } else {
                                 reloadProxies()
                                 if (errorMessage == null) {

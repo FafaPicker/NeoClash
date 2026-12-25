@@ -160,11 +160,13 @@ Kotlin (NeoVpnService)                              Go (neoclashcore / sing-tun)
 
 ### 3.2 TUN 防回环、Netlink 权限规避与物理切网快速收敛
 
-1. **内核 UID 路由防回环（免高频 JNI `protect(fd)` 回调）**：
-   - 利用 Android `VpnService.Builder` 的内核 UID 策略将本应用自身彻底排除在 `tun0` 路由之外，省去每条出站连接跨 JNI 反射回调 `VpnService.protect(fd)` 的锁开销：
-     - **黑名单模式（绕过选中应用，默认）**：强制执行 `builder.addDisallowedApplication(context.packageName)`，再追加用户勾选的国内直连应用集合。
-     - **白名单模式（仅代理选中应用）**：仅对目标应用调用 `builder.addAllowedApplication(pkg)`（在 UI 和 Repository 层强制过滤掉 `context.packageName`，确保自身绝不入白名单）。
-   - **应用自身网络请求路由**：Kotlin 层的 `OkHttpClient`（用于拉取订阅）按当前状态动态路由——当状态为 `ACTIVE` 时优先通过 `Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort))` 请求（若走代理解析失败则自动回退直连重试一次，防止当前选中节点全部失效时连新订阅都无法拉取更新！）；当状态为 `STOPPED` 时直接走物理网络直连。
+1. **Lockdown VPN 兼容的 `VpnService.protect(fd)` 出站保护（替代旧版 `addDisallowedApplication(packageName)`）**：
+   - 在 Go 核心侧通过 `mihomo/component/dialer.DefaultSocketHook` 挂载导出的 `SocketProtector` 接口：除字面回环地址（`127.0.0.0/8`、`::1`）外，所有出站 TCP/UDP/ICMP Socket（含 `""` / `:0` / `0.0.0.0:0` / `[::]:0` 等未指定源地址 UDP `PacketConn`）在建连前统一回调 `VpnService.protect(fd)`（失败即 fail-closed 拦截）。
+   - `PerAppMode.OFF` 与 `BLACKLIST` 模式下**不再**调用 `builder.addDisallowedApplication(packageName)`，从而完整兼容 Android 系统级「始终开启的 VPN + 阻止未通过 VPN 的连接（Lockdown VPN）」零泄漏模式，避免自身出站 Socket 被 `netd` 阻断；`WHITELIST` 模式下仍强制过滤掉自身包名。
+   - **应用自身网络请求路由**：Kotlin 层的 `ProfileRepository`（拉取订阅）按当前状态动态路由：
+     - `ACTIVE` 态下优先通过带鉴权的 `127.0.0.1:<mixed-port>` 代理通道请求；
+     - **防基站探测约束**：连接顺带触发的后台静默更新（`autoUpdateOnConnect`）**严禁**回退物理网直连（失败即中止，防止伪基站故意阻断节点诱发直连暴露订阅域名明文 DNS 与 TLS SNI）；
+     - 仅在用户**手动**添加/更新订阅且代理失败时，弹窗提示直连会向当前基站/Wi-Fi 暴露订阅域名 DNS/SNI（路径与内容仍受 HTTPS 加密保护）；经用户明确确认后，使用先 `socket.bind(null)` 再调 `VpnService.protect(socket)` 的定制 `SocketFactory` 与物理网卡 `Network.getAllByName` 直连重试一次。
 2. **Android 11+ Netlink SELinux 权限拦截规避**：
    - Android 11（API 30）起，SELinux 禁止第三方非特权应用在 Netlink Route Socket 上发送 `RTM_GETLINK`，Go 标准库 `net.Interfaces()` 及 `sing-tun` 默认网卡监控会直接报 `route ip+net: netlinkrib: permission denied` 导致启动失败。
    - **硬性约束**：`ConfigPatcher` 必须在生成的最终运行时配置中**无条件强制覆写 `tun.auto-route: false` 与 `tun.auto-detect-interface: false`**。TUN 路由与系统 DNS 注入完全由 Kotlin `VpnService.Builder` 托管：
@@ -214,16 +216,19 @@ Kotlin (NeoVpnService)                              Go (neoclashcore / sing-tun)
 
 ### 3.4 DNS 引导收敛、280KB 极简 Geo 基线与外部规则集防死锁
 
-1. **解决 Android 无 `/etc/resolv.conf` 与 DNS 并发泛滥问题**：
+1. **解决 Android 无 `/etc/resolv.conf` 与 DNS 泄漏/并发泛滥问题**：
    - Android 不存在 `/etc/resolv.conf`，Go 原生解析器直连 `"system"` 会回退请求 `127.0.0.1:53` 超时失败。
-   - `ConfigPatcher` 强制确保 `dns.default-nameserver`（仅用于解析加密 DoH 域名与代理服务器节点域名的引导 DNS）为**纯 IPv4/IPv6 地址**（默认 `223.5.5.5`、`119.29.29.29`），并自动清理任何订阅中裸写的 `"system"` 字符串。
-   - 摒弃 `clashmi` 动辄 15 个上游同时并发竞速的做法，默认收敛为 **2 个国内 DoH**（`https://dns.alidns.com/dns-query`、`https://doh.pub/dns-query`，用于 `nameserver` / `proxy-server-nameserver` / 国内直连域名）与 **2 个海外 DoH**（Cloudflare / Google，按规则走代理）；开启 `enhanced-mode: fake-ip` + `cache-algorithm: arc`，内置涵盖局域网（`*.lan`、`*.local`、`router.*`）、NTP（`time.*.com`、`pool.ntp.org`）、Android 连通性探测（`connectivitycheck.gstatic.com`、`captive.apple.com`、`msftconnecttest.com`）及 STUN 的精简 `fake-ip-filter`。
+   - `ConfigPatcher` 默认将 `dns.default-nameserver`（仅用于解析加密 DoH 域名与代理节点域名的引导 DNS）替换为**纯 IP 加密 DoH**（`https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`），彻底消除冷启动引导阶段的明文 UDP/53 查询，并清理任何订阅自带的不受信引导 IP 或 `"system"` 字符串；`appendSystemDns` 默认**关闭**（仅在用户显式开启时追加物理网络公网纯 IP DNS，且切网后触发热重载更新）。
+   - 摒弃动辄 15 个上游同时并发竞速的做法，默认收敛为 **2 个国内 DoH**（`https://dns.alidns.com/dns-query`、`https://doh.pub/dns-query`，用于 `proxy-server-nameserver` / `direct-nameserver` 及 `Rule` 模式下 `+.cn` / 局域网策略）与 **2 个海外 DoH**（Cloudflare / Google，按 `MATCH` 选出的主出口组或 `#GLOBAL` 走代理）；`enableDnsOverride` 开启时**整体新建替换 `nameserver-policy`** 并剥离 `fallback`、`fallback-filter`、`edns-client-subnet`、`proxy-server-nameserver-policy`、`direct-nameserver-follow-policy`、`fake-ip-filter-mode`。
+   - 在线切换 `Rule / Global / Direct` 模式时走免重建 `dup(masterTunPfd)` 热重载：**`Global` 模式下强制绑定 `#GLOBAL` 且删除全部 `nameserver-policy`**，确保无任何 `.cn` 或局域网域名绕过全局隧道直连解析。
+   - 开启 `enhanced-mode: fake-ip` + `cache-algorithm: arc`，内置精简 `fake-ip-filter`，并同时强制启用干净的 `sniffer`（HTTP `80/8080-8880`、TLS/QUIC `443/8443`，`parse-pure-ip: true`、`override-destination: true`），防止 HTTPDNS 或内置异步 DoH 纯 IP 连接绕过域名规则。
 2. **280KB 极简 `Country.mmdb` 消除户外 5G 冷启动死锁**：
-   - **死锁隐患分析**：几乎所有机场订阅（如 `NewENET` / `Xfltd`）末尾都包含 `GEOIP,CN,DIRECT`。若 APK 完全不内置 `Country.mmdb`，用户在户外 5G 网络下首次启动或清缓存重连时，`mihomo` 会在代理节点尚未初始化前走物理网络直连 GitHub 同步下载全量 Geo 数据库，导致直接卡死超时、VPN 无法启动！
-   - **极简解法**：不内置 `clashmi` 的 10.7MB `ASN.mmdb` 与 10MB+ `geosite.dat`，仅在 APK `assets/` 内置一份裁剪版 **`Country-only-cn-private.mmdb`（仅含 `CN` 与私有网段 CIDR，体积仅 ~280KB，运行时内存占用 < 1MB）**。应用首次启动或检测到缺失时将其复制到 `filesDir/mihomo/Country.mmdb`，并在配置中强制关闭 `geo-auto-update: false` 与 `geodata-mode: false`（除非订阅显式包含 `GEOSITE` 规则才提示按需下载）。
-3. **外部 `rule-providers` 格式优选与代理下载兜底**：
-   - 自定义分流规则（如对齐家庭路由器的 `privateip`、`cn`、`cnip` 强制 `DIRECT` 规则）优先采用 `mihomo` 原生 **`.mrs`（Mihomo Rule Set）二进制格式**，相比传统 YAML 规则集或 `geosite.dat` 降低 **60% 以上** 解析峰值与常驻堆内存。
-   - 由于本应用通过 `addDisallowedApplication` 排除了 TUN，`mihomo` 自身下载 `rule-providers` 默认走 `DIRECT`。`ConfigPatcher` 会自动扫描所有 `type: http` 的 `rule-providers`：凡 URL 命中 `github.com` / `raw.githubusercontent.com` / `gist.githubusercontent.com` 且未显式配置 `proxy` 字段的，自动将其 `proxy` 绑定至当前主代理选择组（同时支持配置可选 GitHub 镜像前缀供首次冷拉取兜底）。
+   - **死锁隐患分析**：几乎所有机场订阅末尾都包含 `GEOIP,CN,DIRECT`。若 APK 完全不内置 `Country.mmdb`，用户在户外 5G 网络下首次启动或清缓存重连时，`mihomo` 会在代理节点尚未初始化前走物理网络直连 GitHub 同步下载全量 Geo 数据库，导致直接卡死超时、VPN 无法启动！
+   - **极简解法**：不内置 10.7MB `ASN.mmdb` 与 10MB+ `geosite.dat`，仅在 APK `assets/` 内置裁剪版 **`Country-only-cn-private.mmdb`（~280KB）**；配置层无条件强制写入 **`geodata-mode: false`、`geo-auto-update: false`** 并剥离 `geox-url` / `geo-update-interval`，同时在本地缺失对应数据库时自动剥离 `rules` / `sub-rules` 中的 `GEOSITE,*` 与 `IP-ASN,*` 规则（关闭 DNS 覆写时亦会清理 `nameserver-policy` / `proxy-server-nameserver-policy` 中的 `geosite:*` 与 `fallback-filter.geosite`）。
+3. **外部 `rule-providers` / `proxy-providers` 安全与格式优选**：
+   - 自定义分流规则优先采用 `mihomo` 原生 **`.mrs`（Mihomo Rule Set）二进制格式**。
+   - 所有 `type: http` 的 `proxy-providers` / `rule-providers` URL 及 `rule_provider_mirror` 均强制校验 **`https://`**（拦截 `http://` 明文下载被基站篡改），且 `path` 统一重写哈希隔离至 `./providers/` 下。
+   - 针对 `type: http` 的 `rule-providers`，若缺失 `proxy` 字段则自动绑定至基于 `MATCH/FINAL` 优先选取的主代理组（跳过纯 `DIRECT`/`REJECT` 广告拦截组与 `hidden: true` 组）；对 `proxy-providers` 则在 `enforceTlsVerify = true` 时强制注入 `override: { skip-cert-verify: false }` 并剥离 `override-expr`。
 
 ### 3.5 Go Runtime 内存调优与「反基带唤醒」省电基线
 
@@ -232,7 +237,7 @@ Kotlin (NeoVpnService)                              Go (neoclashcore / sing-tun)
 | `GOGC`               | `50`                               | 比默认 `100` 更积极回收短生命周期连接缓冲区，压低常驻 Go Heap 体积               |
 | `GOMEMLIMIT`         | `180MiB`                           | 软内存上限防泄漏；避免设过低（如 64MiB）在解析规则集峰值时引发连续 GC 跑满 CPU   |
 | `geodata-loader`     | `memconservative`                  | 强制使用低内存驻留模式加载 Geo 结构                                              |
-| 物理页主动归还       | `debug.FreeOSMemory()`             | 在配置加载完毕 3 秒后、`SuspendCore()` 停止后、以及 `onTrimMemory()` 时主动归还  |
+| 物理页主动归还       | `debug.FreeOSMemory()`             | App 异步防抖（3s）回收；`SuspendCore()` 双轮 GC + 60ms 窗口释放脏页              |
 | `find-process-mode`  | `off`                              | 分应用路由已由内核 `VpnService` UID 规则完成，关闭按包反查 UID 消除高并发 CPU 刺 |
 | **自动测速懒加载**   | **强制 `lazy: true`**              | **头号省电项**：无实际流量命中该策略组/Provider 时绝不后台测速，熄屏 0 基带唤醒  |
 | **自动测速最小间隔** | **强制钳制 `interval >= 1800` 秒** | 拦截机场订阅默认的 `300s`（5 分钟）高频测速，防止待机频繁拉起 5G Radio Tail      |
@@ -249,40 +254,47 @@ Kotlin (NeoVpnService)                              Go (neoclashcore / sing-tun)
 砍掉一期用不到的 JS 虚拟机与空洞接口抽象，在 Go 侧直接复用 `mihomo` 依赖树中的 `gopkg.in/yaml.v3` 操作 `*yaml.Node` AST（保留原始节点顺序且无需反序列化全部未知协议字段）：
 
 ```go
-// OverrideOptions 由 Kotlin DataStore 序列化为 JSON 传入 Go BuildConfig
+// OverrideOptions 由 Kotlin DataStore 序列化为 JSON 传入 Go StageConfig / BuildConfig
 type OverrideOptions struct {
     ControllerPort       int      `json:"controller_port"`
     ControllerSecret     string   `json:"controller_secret"`
+    ProxySecret          string   `json:"proxy_secret,omitempty"`
     MixedPort            int      `json:"mixed_port"`
     Mode                 string   `json:"mode"` // "rule" | "global" | "direct"
     TunStack             string   `json:"tun_stack"`
     TunMtu               int      `json:"tun_mtu"`
     EnableIpv6           bool     `json:"enable_ipv6"`
+    BypassLan            *bool    `json:"bypass_lan,omitempty"`
     EnableDnsOverride    bool     `json:"enable_dns_override"`
     SystemDnsServers     []string `json:"system_dns_servers"`
     CustomDomesticDirect bool     `json:"custom_domestic_direct"`
     PrependRules         []string `json:"prepend_rules"`
     MinTestIntervalSec   int      `json:"min_test_interval_sec"` // 默认 1800
-    RuleProviderMirror   string   `json:"rule_provider_mirror"`  // 可选 GitHub 加速前缀
+    RuleProviderMirror   string   `json:"rule_provider_mirror"`  // 可选 https:// GitHub 加速前缀
+    UnifiedDelay         bool     `json:"unified_delay"`
+    AllowGeoSite         bool     `json:"allow_geosite,omitempty"`
+    AllowASN             bool     `json:"allow_asn,omitempty"`
+    AllowInsecureTls     bool     `json:"allow_insecure_tls,omitempty"` // 默认 enforceTlsVerify=true 即 false
 }
 ```
 
-`BuildConfig` 按固定顺序串行执行以下 4 个纯函数变换步骤，并最终调用 `executor.ParseWithBytes()` 做一次严格语法与协议合法性预校验（校验通过才原子写入运行时 `runtime.yaml`，防止坏配置覆盖正在运行的正常配置）：
+解析入口 `parseRootMapping` 会先执行 **YAML 锚点/别名展开、`<<` 合并键摊平与重复键去重**（带 `maxDepth=64` 与循环引用拒绝），杜绝锚点继承或重复键绕过安全清洗。随后 `StageConfig`（纯内存交接，零 `runtime.yaml` 磁盘读写）按固定顺序串行执行 4 个变换步骤并调用 `executor.ParseWithBytes()` 预校验：
 
 1. **`enforceCoreRuntime(doc, opts)`**：
-   - 强制写入 `external-controller: 127.0.0.1:<ControllerPort>`、`secret: <ControllerSecret>`、`mixed-port: <MixedPort>`、`mode: <Mode>`、`ipv6: <EnableIpv6>`；
-   - 强制关闭桌面/外部面板资产加载（清空 `external-ui`、`external-ui-url`），设置 `find-process-mode: off`、`geodata-loader: memconservative`、`geo-auto-update: false`、`profile.store-selected: true`、`profile.store-fake-ip: true`；
-   - 强制初始化 `tun` 块（`enable: true`、`stack`、`mtu`、`auto-route: false`、`auto-detect-interface: false`、`dns-hijack: [any:53, tcp://any:53]`；注：`file-descriptor` 不落盘进静态文件，而是在 `ApplyTunConfig(path, fd)` 内存中动态注入）。
+   - 强制写入 `mixed-port`、`allow-lan: false`、`bind-address: 127.0.0.1`、`mode`、`ipv6`、`unified-delay`、`find-process-mode: off`、`geodata-mode: false`、`geodata-loader: memconservative`、`geo-auto-update: false`、`profile.store-selected: true`、`profile.store-fake-ip: false`；
+   - 循环删除全部同名危险键（含 `hosts`、`tls`、`listeners`、`tunnels`、`geox-url`、`geo-update-interval`、`external-controller-*`、`secret`、`external-ui*`、`inbound-tfo`/`inbound-mptcp`、`routing-mark`、`interface-name`）；
+   - 强制写入受控 `tun` 块（剔除静态 `file-descriptor`、`device`、`include/exclude-package`、`include/exclude-uid`、`route-address-set`、`auto-redirect`）并整体替换干净的 `sniffer` 块（HTTP/TLS/QUIC，`parse-pure-ip: true`、`override-destination: true`）。
 2. **`enforceBatteryAndProviders(doc, opts)`**：
-   - 遍历 `proxy-groups` 中所有 `url-test`、`fallback`、`load-balance` 组，强制设置 `lazy: true`，并将小于 `MinTestIntervalSec`（默认 `1800`）的 `interval` 提升至 `1800`；
-   - 遍历 `proxy-providers` 的 `health-check` 块执行相同 `lazy: true` 与 `interval >= 1800` 钳制；
-   - 遍历 `rule-providers`：若 `type == "http"` 且 URL 指向 GitHub 域名且缺失 `proxy` 字段，自动注入首个顶层可选代理组名称（或替换用户配置的 `RuleProviderMirror`）。
-3. **`applyDnsOverride(doc, opts)`**：
-   - 清洗 `default-nameserver`，剔除非法 `"system"`，保证至少包含纯 IP `223.5.5.5`、`119.29.29.29`；
-   - 当 `EnableDnsOverride == true` 时，注入精简 DoH 策略、`fake-ip`、`cache-algorithm: arc`、`fake-ip-filter`，并将 Kotlin 传入的当前物理网络纯 IP `SystemDnsServers` 安全追加至直连/引导解析列表。
+   - 清理内联 `proxies` 的 `interface-name`/`routing-mark`，并在 `enforceTlsVerify = true`（`AllowInsecureTls = false`）时强写 `skip-cert-verify: false`；
+   - 钳制 `url-test` / `fallback` / `load-balance` 与 `health-check` 的 `lazy: true` 与 `interval >= 1800`；
+   - 优先从 `rules` 末尾 `MATCH`/`FINAL` 选取非纯 `DIRECT`/`REJECT` 的主代理组（避免误选前置广告拦截组）；
+   - 对 `proxy-providers` 与 `rule-providers` 强制隔离 `path` 至 `./providers/`，拦截一切非 `https://` URL 与镜像前缀；`proxy-providers` 强制注入 `override.skip-cert-verify: false` 并剥离 `override-expr`，`rule-providers` 缺失 `proxy` 时自动绑定主代理组。
+3. **`applyDnsOverride(doc, opts, primaryGroup)`**：
+   - `EnableDnsOverride = true` 时弃用订阅自带 `default-nameserver`，采用纯 IP DoH `https://223.5.5.5/dns-query` 与 `https://1.12.12.12/dns-query`（仅在显式开启 `appendSystemDns` 时追加公网系统 DNS），并删除 `fallback`、`fallback-filter`、`edns-client-subnet`、`proxy-server-nameserver-policy`、`direct-nameserver-follow-policy`、`fake-ip-filter-mode`；
+   - `Global` 模式绑定 `#GLOBAL` 且删除 `nameserver-policy`；`Rule` 模式整体新建替换 `nameserver-policy`（仅在对应开关开启时写入 `+.cn` 与局域网/NTP 策略），支持组名含 `#` 经 URL fragment 编码透传。
 4. **`applyCustomRules(doc, opts)`**：
-   - 将用户自定义的 `PrependRules` 插入 `rules` 序列最顶端（最高优先级）；
-   - 若开启 `CustomDomesticDirect`（国内与私有地址强直连防跑流量），确保私有网段与 `CN` 规则显式指向 `DIRECT`（不依赖可能被误选为节点的策略组）。
+   - 在 `rules` 与 `sub-rules` 中剥离本地缺失数据库时的 `GEOSITE,*` 与 `IP-ASN,*`；
+   - 将 `PrependRules` 与 IPv6 快速 `REJECT`（关闭 IPv6 时）置顶；若 `bypass_lan = false`，**仅**保留 `127.0.0.0/8` 回环 `DIRECT`，并剔除订阅自带的 RFC1918 / CGNAT (`100.64.0.0/10`) / 链路本地 / ULA / 组播 `,DIRECT` 规则，真正将流量收敛进隧道策略。
 
 ---
 
@@ -320,11 +332,16 @@ gomobile bind `
 | Go 导出方法签名                                                    | 职责与异常契约说明                                                                        |
 |--------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
 | `InitCore(homeDir string, memLimitMB int64) error`                 | 进程级幂等初始化（`sync.Once`）：设 `constant.SetHomeDir`、`GOGC=50`、`GOMEMLIMIT`        |
-| `BuildConfig(basePath, outPath, overrideJson string) error`        | 执行 4 步 `ConfigPatcher`、`ParseWithBytes` 预校验通过后原子落盘至 `outPath`              |
-| `ApplyTunConfig(yamlPath string, detachedFd int) (int, error)`     | 启动/复用 `hub/route` 并返回监听端口，注入 `file-descriptor` 应用配置；失败必关 FD        |
-| `SuspendCore() error`                                              | 关闭 `hub/route` 监听，应用 `DormantYAML`（端口置 0、关 TUN）、断活跃连接、`FreeOSMemory` |
-| `ResetConnections()`                                               | 物理切网时调用：关闭 `statistic.DefaultManager` 现有连接并清空 `resolver` DNS 缓存        |
-| `FreeMemory()`                                                     | 供 Kotlin `Service.onTrimMemory()` 回调：触发 `runtime.GC()` + `FreeOSMemory()`           |
+| `SetSocketProtector(p SocketProtector)`                            | 注册/清理 Android `VpnService.protect(fd)` 回调（豁免字面回环地址，保护出站 TCP/UDP/ICMP） |
+| `StageConfig(basePath, overrideJson string) (int64, error)`        | 纯内存执行 YAML 展开与 4 步覆写 + `ParseWithBytes` 预校验，零磁盘中转返回单调 `stageId`    |
+| `ApplyStagedTunConfig(stageId int64, detachedFd int) (int, error)` | 按 `stageId` 消费内存配置并应用 TUN/控制面/回环 `mixed-port` 自愈；失败必关 FD 并复位状态 |
+| `ValidateConfigContent(rawYaml, overrideJson string) error`        | 校验远端/导入订阅 YAML 语法（不改动会话密钥或暂存状态），防止损坏本地可用配置              |
+| `GetActiveMixedPort() int`                                         | 返回 `mihomo` 实际监听的本机回环 `mixed-port`（未启动返回 `0`）                            |
+| `BuildConfig(basePath, outPath, overrideJson string) error`        | 保留的落盘覆写与校验入口（主要供离线测试与兼容调用）                                       |
+| `ApplyTunConfig(yamlPath string, detachedFd int) (int, error)`     | 从文件加载并应用配置与 TUN FD；TUN 启动失败时同步重置 `running`/`controllerActive`         |
+| `SuspendCore() error`                                              | 复位状态并切至 `DormantYAML`，执行双轮 GC + 60ms finalizer 窗口后归还脏页                 |
+| `ResetConnections()`                                               | 持 `coreMu` 锁并确认运行态后关闭活跃连接并清空 `resolver` DNS 缓存                         |
+| `FreeMemory()`                                                     | 供 Kotlin `NeoClashApp.onTrimMemory()` 异步防抖回调：触发 `runtime.GC()` + `FreeOSMemory`  |
 | `IsRunning() bool`                                                 | 返回当前是否处于活跃 TUN 代理态（非 `Dormant` 态）                                        |
 
 ### 4.3 本地控制面 API 通信与安全隔离（`MihomoApiClient`）
@@ -496,8 +513,11 @@ NeoClash/
 1. **One UI 9 安全锁屏对 Routine「执行应用操作」的拦截预案**：
    - **风险描述**：虽然 `ExternalControlActivity` 已配置 `showWhenLocked="true"` + `turnScreenOn="false"` + 电池「不受限制」，但若三星 One UI 9 的系统 `Modes and Routines` 宿主应用自身在安全锁屏（未触发手表/地点 Extend Unlock）下强制挂起所有 `App Shortcut` 类型动作直至用户解锁屏幕，则手机锁屏揣在兜里刚离家但尚未亮屏解锁的那段窗口期内，代理会推迟到首次解锁瞬间才启动。
    - **兜底预案**：在阶段二真机门禁中立即实测该行为。若实测解锁前就已经静默拉起（最佳情况），无需任何额外代码；若 One UI 9 宿主确有锁屏挂起限制且你要求「锁屏在兜里未解锁时也必须立刻收海外推送」，只需在设置页保留一个可选的轻量开关（或用 MacroDroid/Tasker 发鉴权广播至 `AutomationReceiver`，广播不受锁屏 Activity 限制）。
-2. **全部代理节点失效时的「订阅自愈更新」防死锁**：
-   - **风险描述**：`ACTIVE` 状态下若当前订阅的所有节点均已过期/被封，此时用户在主页点击「更新订阅」，若 `OkHttpClient` 死板地只走 `127.0.0.1:<mixed-port>`，更新请求会因代理不通而失败，陷入「不更新没可用节点、没可用节点又更新不了」的死锁。
-   - **已内置解法**：`ProfileRepository` 拉取订阅采用**「双通道自动回退」**——`ACTIVE` 态下优先走 `127.0.0.1:<mixed-port>`（超时上限 8 秒）；一旦代理通道抛异常或返回非 2xx，立即自动使用无代理 `OkHttpClient.Builder().proxy(Proxy.NO_PROXY)`（因本应用已 `addDisallowedApplication` 绕过 TUN，直连请求直接走底层 5G/Wi-Fi 物理网卡）重试一次拉取机场直连订阅域名。
-3. **`cache.db`（`bbolt`）在进程被系统强杀时的刷盘安全**：
+2. **全部代理节点失效时的「订阅自愈更新」防死锁与防探测策略**：
+   - **风险描述**：`ACTIVE` 状态下若当前订阅的所有节点均已过期/被封（或遭伪基站恶意丢包阻断），盲目静默回退物理网直连拉取订阅会向当前基站暴露订阅域名的明文 DNS 与 TLS SNI；但完全禁止直连又会在节点全部失效时陷入更新死锁。
+   - **已内置解法**：`ProfileRepository` 默认禁止后台静默更新回退直连（`autoUpdateOnConnect` 仅走鉴权 `127.0.0.1:<mixed-port>`，失败即放弃）；仅在用户**手动**点击添加/更新且代理失败时抛出 `ProxyFetchFailedException`，由 UI 弹窗显式提示风险并在用户确认后才通过 `Socket.bind(null)` + `VpnService.protect(socket)` 与物理网卡 DNS 直连重试一次。
+3. **离家切网自动化拉起的裸奔时间窗与系统 Lockdown VPN 兜底**：
+   - **风险描述**：在家 `STOPPED`、离家靠 One UI Routine 触发连接时，从断开 Wi-Fi 到拉起透明 Activity 建立 `tun0` 之间存在约 `0.5~3s` 空窗期。
+   - **已内置解法**：已改用 `VpnService.protect(fd)` 放行自身出站 Socket，**完整兼容 Android 系统「始终开启的 VPN + 阻止未通过 VPN 的连接（Lockdown VPN）」**。对安全敏感场景，可在系统 VPN 设置中开启该模式彻底消除切网空窗期的旁路直连。
+4. **`cache.db`（`bbolt`）在进程被系统强杀时的刷盘安全**：
    - `mihomo` 的 `bbolt` 数据库采用 `mmap` + CoW B+ 树事务写入，每次切换节点（`PUT /proxies/{name}`）在事务提交时即已完成落盘，不依赖 `executor.Shutdown()` 刷盘，因此单进程在 `STOPPED` 处于 Cached 态被系统 LMK 回收时不会损坏 `cache.db`。

@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -51,7 +53,9 @@ import com.neoclash.core.MihomoApiClient
 import com.neoclash.core.TrafficSample
 import com.neoclash.core.VpnState
 import com.neoclash.data.ProfileRepository
+import com.neoclash.data.ProxyFetchFailedException
 import com.neoclash.data.ProxyMode
+import com.neoclash.data.SubscriptionProfile
 import com.neoclash.data.UserSettings
 import com.neoclash.service.NeoVpnService
 import com.neoclash.ui.common.SubscriptionUserInfoView
@@ -88,15 +92,14 @@ fun HomeScreen(
         value = if (activeProfile == null) {
             0
         } else {
-            withContext(Dispatchers.IO) {
-                ProfileRepository.countInsecureTlsNodesInFile(app.profileRepository.getYamlFile(activeProfile.id))
-            }
+            app.profileRepository.resolveInsecureNodeCount(activeProfile)
         }
     }
 
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var isRefreshingSub by remember { mutableStateOf(false) }
     var profileMenuExpanded by remember { mutableStateOf(false) }
+    var pendingDirectFallbackProfile by remember { mutableStateOf<SubscriptionProfile?>(null) }
     val appVersion = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
@@ -120,6 +123,34 @@ fun HomeScreen(
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             NeoVpnService.start(context)
+        }
+    }
+
+    suspend fun refreshActiveProfile(target: SubscriptionProfile, allowDirectFallback: Boolean) {
+        isRefreshingSub = true
+        feedbackMessage = null
+        try {
+            app.profileRepository.fetchAndSaveProfile(
+                name = target.name,
+                url = target.url,
+                existingId = target.id,
+                useLocalProxy = coreStatus.state == VpnState.ACTIVE,
+                mixedPort = coreStatus.mixedPort,
+                proxySecret = app.coreController.proxySecret,
+                allowDirectFallback = allowDirectFallback
+            )
+            if (coreStatus.state == VpnState.ACTIVE) {
+                NeoVpnService.reload(context)
+            } else {
+                app.proxySnapshotStore.clearProfileCache(target.id)
+            }
+            feedbackMessage = "订阅「${target.name}」已更新"
+        } catch (_: ProxyFetchFailedException) {
+            pendingDirectFallbackProfile = target
+        } catch (t: Throwable) {
+            feedbackMessage = t.message
+        } finally {
+            isRefreshingSub = false
         }
     }
 
@@ -253,10 +284,10 @@ fun HomeScreen(
                             scope.launch {
                                 feedbackMessage = null
                                 runCatching {
-                                    if (coreStatus.state == VpnState.ACTIVE) {
-                                        app.coreController.switchMode(mode)
-                                    }
                                     app.preferences.setProxyMode(mode)
+                                    if (coreStatus.state == VpnState.ACTIVE) {
+                                        NeoVpnService.reload(context)
+                                    }
                                 }.onFailure { feedbackMessage = it.message }
                             }
                         },
@@ -314,25 +345,7 @@ fun HomeScreen(
                                     enabled = !isRefreshingSub,
                                     onClick = {
                                         scope.launch {
-                                            isRefreshingSub = true
-                                            feedbackMessage = null
-                                            runCatching {
-                                                app.profileRepository.fetchAndSaveProfile(
-                                                    name = activeProfile.name,
-                                                    url = activeProfile.url,
-                                                    existingId = activeProfile.id,
-                                                    useLocalProxy = coreStatus.state == VpnState.ACTIVE,
-                                                    mixedPort = coreStatus.mixedPort,
-                                                    proxySecret = app.coreController.proxySecret
-                                                )
-                                                if (coreStatus.state == VpnState.ACTIVE) {
-                                                    NeoVpnService.reload(context)
-                                                } else {
-                                                    app.proxySnapshotStore.clearProfileCache(activeProfile.id)
-                                                }
-                                                feedbackMessage = "订阅「${activeProfile.name}」已更新"
-                                            }.onFailure { feedbackMessage = it.message }
-                                            isRefreshingSub = false
+                                            refreshActiveProfile(activeProfile, allowDirectFallback = false)
                                         }
                                     }
                                 ) {
@@ -377,6 +390,28 @@ fun HomeScreen(
         } else {
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    pendingDirectFallbackProfile?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDirectFallbackProfile = null },
+            title = { Text("代理拉取订阅失败") },
+            text = {
+                Text(
+                    "通过当前代理节点更新「${target.name}」失败。若改走物理网络直连，将向当前基站 / Wi-Fi 暴露订阅域名的 DNS 与 TLS SNI（路径与内容仍受 HTTPS 加密保护）。是否继续直连更新？",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDirectFallbackProfile = null
+                    scope.launch { refreshActiveProfile(target, allowDirectFallback = true) }
+                }) { Text("直连重试") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDirectFallbackProfile = null }) { Text("取消") }
+            }
+        )
     }
 }
 

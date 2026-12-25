@@ -32,7 +32,7 @@ data class BackupSettingsPayload(
     val enableIpv6: Boolean = false,
     val bypassLan: Boolean = true,
     val enableDnsOverride: Boolean = true,
-    val appendSystemDns: Boolean = true,
+    val appendSystemDns: Boolean = false,
     val customDomesticDirect: Boolean = true,
     val prependRules: List<String> = emptyList(),
     val perAppMode: PerAppMode = PerAppMode.OFF,
@@ -41,7 +41,7 @@ data class BackupSettingsPayload(
     val bootAutoResume: Boolean = false,
     val ruleProviderMirror: String = "",
     val unifiedDelay: Boolean = true,
-    val enforceTlsVerify: Boolean = false
+    val enforceTlsVerify: Boolean = true
 ) {
     companion object {
         fun fromUserSettings(settings: UserSettings): BackupSettingsPayload = BackupSettingsPayload(
@@ -264,8 +264,11 @@ object BackupManager {
             }
         }
 
-        if (preferences.currentSettings().activeProfileId == null && firstImportedId != null) {
-            preferences.setActiveProfileId(firstImportedId)
+        val currentActiveId = preferences.currentSettings().activeProfileId
+        val activeMissing = currentActiveId == null || profileRepository.getProfile(currentActiveId) == null
+        val fallbackId = firstImportedId ?: profileRepository.profiles.value.firstOrNull()?.id
+        if (activeMissing && fallbackId != null) {
+            preferences.setActiveProfileId(fallbackId)
         }
 
         return BackupImportSummary(
@@ -300,6 +303,9 @@ object BackupManager {
         val decoder = Base64.getDecoder()
         val salt = decoder.decode(payload.saltBase64)
         val iv = decoder.decode(payload.ivBase64)
+        require(salt.size == SALT_BYTES && iv.size == IV_BYTES) {
+            "不支持的备份加密参数"
+        }
         val ciphertext = decoder.decode(payload.ciphertextBase64)
         val key = deriveAesKey(passphrase, salt, payload.iterations)
         return try {

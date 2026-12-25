@@ -1,6 +1,7 @@
 package com.neoclash.data
 
 import android.content.Context
+import android.net.Network
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -11,18 +12,27 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+
+class ProxyFetchFailedException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 class ProfileRepository(
     private val context: Context,
-    baseHttpClient: OkHttpClient? = null
+    baseHttpClient: OkHttpClient? = null,
+    private val directSocketProtector: ((Socket) -> Boolean)? = null,
+    private val physicalNetworkProvider: (() -> Network?)? = null,
+    private val coreValidator: ((String) -> Unit)? = null
 ) {
 
     private val json = Json {
@@ -50,26 +60,54 @@ class ProfileRepository(
         return _profiles.value.firstOrNull { it.id == profileId }
     }
 
+    suspend fun resolveInsecureNodeCount(profile: SubscriptionProfile): Int {
+        if (profile.insecureNodeCount >= 0) return profile.insecureNodeCount
+        return withContext(Dispatchers.IO) {
+            val computed = countInsecureTlsNodesInFile(getYamlFile(profile.id))
+            ioMutex.withLock {
+                val currentList = _profiles.value
+                val idx = currentList.indexOfFirst { it.id == profile.id }
+                if (idx >= 0 && currentList[idx].insecureNodeCount != computed) {
+                    val updated = currentList.toMutableList()
+                    updated[idx] = updated[idx].copy(insecureNodeCount = computed)
+                    saveIndexLocked(updated)
+                    _profiles.value = updated
+                }
+            }
+            computed
+        }
+    }
+
     suspend fun fetchAndSaveProfile(
         name: String,
         url: String,
         existingId: String? = null,
         useLocalProxy: Boolean = false,
         mixedPort: Int = 0,
-        proxySecret: String = ""
+        proxySecret: String = "",
+        allowDirectFallback: Boolean = false
     ): SubscriptionProfile = withContext(Dispatchers.IO) {
         val trimmedUrl = url.trim()
         requireHttpsUrl(trimmedUrl)
 
-        val (body, userInfo) = downloadWithFallback(trimmedUrl, useLocalProxy, mixedPort, proxySecret)
+        val (body, userInfo) = downloadWithFallback(
+            url = trimmedUrl,
+            useLocalProxy = useLocalProxy,
+            mixedPort = mixedPort,
+            proxySecret = proxySecret,
+            allowDirectFallback = allowDirectFallback
+        )
         validateClashYaml(body)
+        coreValidator?.invoke(body)
+        val insecureCount = countInsecureTlsNodes(body)
         val id = existingId ?: UUID.randomUUID().toString()
         val profile = SubscriptionProfile(
             id = id,
             name = name.trim().ifEmpty { "订阅 ${(_profiles.value.size + 1)}" },
             url = trimmedUrl,
             updatedAtEpochMs = System.currentTimeMillis(),
-            userInfo = userInfo
+            userInfo = userInfo,
+            insecureNodeCount = insecureCount
         )
 
         ioMutex.withLock {
@@ -87,13 +125,16 @@ class ProfileRepository(
     suspend fun importRawYaml(name: String, yamlContent: String): SubscriptionProfile =
         withContext(Dispatchers.IO) {
             validateClashYaml(yamlContent)
+            coreValidator?.invoke(yamlContent)
+            val insecureCount = countInsecureTlsNodes(yamlContent)
             val id = UUID.randomUUID().toString()
             val profile = SubscriptionProfile(
                 id = id,
                 name = name.trim().ifEmpty { "本地配置" },
                 url = "",
                 updatedAtEpochMs = System.currentTimeMillis(),
-                userInfo = null
+                userInfo = null,
+                insecureNodeCount = insecureCount
             )
             ioMutex.withLock {
                 profilesDir.mkdirs()
@@ -119,7 +160,8 @@ class ProfileRepository(
         maxAgeMs: Long = 24L * 60 * 60 * 1000,
         useLocalProxy: Boolean,
         mixedPort: Int,
-        proxySecret: String = ""
+        proxySecret: String = "",
+        allowDirectFallback: Boolean = false
     ): Boolean {
         val current = getProfile(profileId) ?: return false
         if (current.url.isBlank()) return false
@@ -130,18 +172,20 @@ class ProfileRepository(
             existingId = current.id,
             useLocalProxy = useLocalProxy,
             mixedPort = mixedPort,
-            proxySecret = proxySecret
+            proxySecret = proxySecret,
+            allowDirectFallback = allowDirectFallback
         )
         return true
     }
 
-    // Try authenticated local proxy first when VPN is active; fall back to direct HTTPS physical network
-    // once if all current nodes are dead, preventing a chicken-and-egg subscription update deadlock.
+    // Try authenticated local proxy first when VPN is active; only hit the physical network
+    // directly when the caller explicitly consents, preventing rogue base stations from probing SNI/DNS.
     private fun downloadWithFallback(
         url: String,
         useLocalProxy: Boolean,
         mixedPort: Int,
-        proxySecret: String
+        proxySecret: String,
+        allowDirectFallback: Boolean
     ): Pair<String, SubscriptionUserInfo?> {
         if (useLocalProxy && mixedPort > 0) {
             val builder = directClient.newBuilder()
@@ -158,9 +202,92 @@ class ProfileRepository(
                 }
             }
             val proxiedClient = builder.build()
-            runCatching { return executeFetch(proxiedClient, url) }
+            val proxyResult = runCatching { executeFetch(proxiedClient, url) }
+            proxyResult.onSuccess { return it }
+            if (!allowDirectFallback) {
+                throw ProxyFetchFailedException(
+                    "通过代理通道拉取订阅失败（已拦截物理网直连回退以防基站嗅探订阅域名）",
+                    proxyResult.exceptionOrNull()
+                )
+            }
+            return executeFetch(buildProtectedDirectClient(), url)
         }
         return executeFetch(directClient, url)
+    }
+
+    private fun buildProtectedDirectClient(): OkHttpClient {
+        val protector = directSocketProtector
+        val networkProvider = physicalNetworkProvider
+        if (protector == null && networkProvider == null) return directClient
+
+        val builder = directClient.newBuilder()
+        if (protector != null) {
+            builder.socketFactory(ProtectedSocketFactory(protector))
+        }
+        if (networkProvider != null) {
+            builder.dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val net = networkProvider()
+                    return if (net != null) {
+                        net.getAllByName(hostname).toList()
+                    } else {
+                        Dns.SYSTEM.lookup(hostname)
+                    }
+                }
+            })
+        }
+        return builder.build()
+    }
+
+    private class ProtectedSocketFactory(
+        private val protectSocket: (Socket) -> Boolean
+    ) : SocketFactory() {
+        private fun createProtected(): Socket {
+            val socket = Socket()
+            // Android libcore allocates the OS descriptor lazily; bind(null) before protect() so VpnService accepts it.
+            socket.bind(null)
+            if (!protectSocket(socket)) {
+                runCatching { socket.close() }
+                throw IOException("无法保护直连订阅 Socket（VpnService.protect 返回失败）")
+            }
+            return socket
+        }
+
+        override fun createSocket(): Socket = createProtected()
+
+        override fun createSocket(host: String, port: Int): Socket {
+            val socket = createProtected()
+            socket.connect(InetSocketAddress(host, port))
+            return socket
+        }
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+            val socket = Socket()
+            socket.bind(InetSocketAddress(localHost, localPort))
+            if (!protectSocket(socket)) {
+                runCatching { socket.close() }
+                throw IOException("无法保护直连订阅 Socket（VpnService.protect 返回失败）")
+            }
+            socket.connect(InetSocketAddress(host, port))
+            return socket
+        }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            val socket = createProtected()
+            socket.connect(InetSocketAddress(host, port))
+            return socket
+        }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+            val socket = Socket()
+            socket.bind(InetSocketAddress(localAddress, localPort))
+            if (!protectSocket(socket)) {
+                runCatching { socket.close() }
+                throw IOException("无法保护直连订阅 Socket（VpnService.protect 返回失败）")
+            }
+            socket.connect(InetSocketAddress(address, port))
+            return socket
+        }
     }
 
     private fun executeFetch(client: OkHttpClient, url: String): Pair<String, SubscriptionUserInfo?> {
@@ -207,6 +334,7 @@ class ProfileRepository(
 
     companion object {
         private val validTopLevelKeys = listOf("proxies:", "proxy-providers:", "proxy-groups:", "rules:")
+        private val validJsonKeys = listOf("\"proxies\"", "\"proxy-providers\"", "\"proxy-groups\"", "\"rules\"")
         private val insecureTlsPattern = Regex(
             """(?:^|[\s{,])["']?skip-cert-verify["']?\s*:\s*["']?true["']?(?=\s|$|[,}#])""",
             RegexOption.IGNORE_CASE
@@ -254,11 +382,15 @@ class ProfileRepository(
             require(!headLower.startsWith("<!doctype") && !headLower.startsWith("<html")) {
                 "响应内容是网页而非 Clash YAML 配置"
             }
-            val hasClashSection = trimmed.lineSequence().any { line ->
-                val t = line.trimStart()
-                !t.startsWith("#") && validTopLevelKeys.any { key -> t.startsWith(key) }
+            val isJsonClash = trimmed.startsWith("{") && validJsonKeys.any { key ->
+                Regex("""${Regex.escape(key)}\s*:""").containsMatchIn(trimmed)
             }
-            require(hasClashSection) {
+            val isYamlClash = trimmed.lineSequence().any { line ->
+                if (line.startsWith(' ') || line.startsWith('\t')) return@any false
+                if (line.isBlank() || line.startsWith('#')) return@any false
+                validTopLevelKeys.any { key -> line.startsWith(key) }
+            }
+            require(isJsonClash || isYamlClash) {
                 "订阅内容缺少 Clash 配置段（proxies / proxy-groups / rules）"
             }
         }

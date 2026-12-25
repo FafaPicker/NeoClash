@@ -85,6 +85,25 @@ class ProxySnapshotStore(context: Context) {
         }
     }
 
+    suspend fun peekPendingSelections(profileId: String): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            ioMutex.withLock {
+                readCacheLocked(profileId)?.pendingSelections.orEmpty()
+            }
+        }
+
+    suspend fun removePendingSelections(profileId: String, groupNames: Set<String>) =
+        withContext(Dispatchers.IO) {
+            if (groupNames.isEmpty()) return@withContext
+            ioMutex.withLock {
+                val existing = readCacheLocked(profileId) ?: return@withLock
+                val remaining = existing.pendingSelections.filterKeys { it !in groupNames }
+                if (remaining.size != existing.pendingSelections.size) {
+                    writeCacheLocked(profileId, existing.copy(pendingSelections = remaining))
+                }
+            }
+        }
+
     suspend fun consumePendingSelections(profileId: String): Map<String, String> =
         withContext(Dispatchers.IO) {
             ioMutex.withLock {
@@ -150,6 +169,9 @@ object ProfileYamlPreviewParser {
         var name: String = "",
         var type: String = "",
         var hidden: Boolean = false,
+        var includeAll: Boolean = false,
+        var filter: String = "",
+        var excludeFilter: String = "",
         val members: MutableList<String> = mutableListOf()
     )
 
@@ -169,6 +191,7 @@ object ProfileYamlPreviewParser {
         nodes["REJECT"] = ProxyNodeInfo("REJECT", "Reject", 0)
 
         val rawGroups = ArrayList<RawGroup>()
+        val inlineProxyNames = ArrayList<String>()
         var section = ""
         var currentProxyName: String? = null
         var currentProxyType: String? = null
@@ -178,6 +201,7 @@ object ProfileYamlPreviewParser {
 
         fun flushProxy() {
             val n = currentProxyName?.takeIf { it.isNotBlank() } ?: return
+            if (n !in nodes) inlineProxyNames += n
             nodes[n] = ProxyNodeInfo(n, normalizeProtocol(currentProxyType.orEmpty()), 0)
             currentProxyName = null
             currentProxyType = null
@@ -217,6 +241,7 @@ object ProfileYamlPreviewParser {
                             val fields = parseFlowMap(body)
                             val n = fields["name"].orEmpty()
                             if (n.isNotBlank()) {
+                                if (n !in nodes) inlineProxyNames += n
                                 nodes[n] = ProxyNodeInfo(n, normalizeProtocol(fields["type"].orEmpty()), 0)
                             }
                         } else {
@@ -244,7 +269,11 @@ object ProfileYamlPreviewParser {
                             val g = RawGroup(
                                 name = fields["name"].orEmpty(),
                                 type = fields["type"].orEmpty(),
-                                hidden = fields["hidden"].equals("true", ignoreCase = true)
+                                hidden = fields["hidden"].equals("true", ignoreCase = true),
+                                includeAll = fields["include-all"].equals("true", ignoreCase = true) ||
+                                    fields["include-all-proxies"].equals("true", ignoreCase = true),
+                                filter = fields["filter"].orEmpty(),
+                                excludeFilter = fields["exclude-filter"].orEmpty()
                             )
                             fields["proxies"]?.let { g.members.addAll(parseFlowList(it)) }
                             if (g.name.isNotBlank()) rawGroups += g
@@ -280,13 +309,25 @@ object ProfileYamlPreviewParser {
 
         val groups = rawGroups.mapNotNull { g ->
             val normType = typeNormalization[g.type.lowercase()] ?: return@mapNotNull null
-            if (g.hidden || g.members.isEmpty()) return@mapNotNull null
+            if (g.hidden) return@mapNotNull null
+            val allMembers = LinkedHashSet<String>(g.members)
+            if (g.includeAll) {
+                val includeRegex = g.filter.takeIf { it.isNotBlank() }?.let { runCatching { Regex(it) }.getOrNull() }
+                val excludeRegex = g.excludeFilter.takeIf { it.isNotBlank() }?.let { runCatching { Regex(it) }.getOrNull() }
+                for (proxyName in inlineProxyNames) {
+                    if (includeRegex != null && !includeRegex.containsMatchIn(proxyName)) continue
+                    if (excludeRegex != null && excludeRegex.containsMatchIn(proxyName)) continue
+                    allMembers += proxyName
+                }
+            }
+            if (allMembers.isEmpty()) return@mapNotNull null
+            val memberList = allMembers.toList()
             nodes[g.name] = ProxyNodeInfo(g.name, normType, 0)
             ProxyGroupInfo(
                 name = g.name,
                 type = normType,
-                now = g.members.first(),
-                all = g.members.toList(),
+                now = memberList.first(),
+                all = memberList,
                 isSelectable = normType == "Selector"
             )
         }
@@ -298,6 +339,10 @@ object ProfileYamlPreviewParser {
             "name" -> group.name = value
             "type" -> group.type = value
             "hidden" -> group.hidden = value.equals("true", ignoreCase = true)
+            "include-all", "include-all-proxies" ->
+                group.includeAll = group.includeAll || value.equals("true", ignoreCase = true)
+            "filter" -> group.filter = value
+            "exclude-filter" -> group.excludeFilter = value
             "proxies" -> if (value.startsWith("[")) group.members.addAll(parseFlowList(value))
         }
     }
@@ -321,7 +366,7 @@ object ProfileYamlPreviewParser {
     private fun parseKeyValue(text: String): Pair<String, String>? {
         val idx = text.indexOf(':')
         if (idx <= 0) return null
-        val key = text.substring(0, idx).trim()
+        val key = unquote(text.substring(0, idx).trim())
         val value = unquote(text.substring(idx + 1).trim())
         return key to value
     }

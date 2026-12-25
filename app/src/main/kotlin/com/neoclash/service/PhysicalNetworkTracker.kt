@@ -115,13 +115,23 @@ class PhysicalNetworkTracker(
     }
 
     private fun selectBestNetwork(): Network? {
-        return trackedNetworks.entries
-            .filter { (_, st) -> st.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
-            .maxByOrNull { (_, st) -> transportPriority(st.capabilities) }
-            ?.key
-            ?: trackedNetworks.entries
-                .maxByOrNull { (_, st) -> transportPriority(st.capabilities) }
-                ?.key
+        val snapshot = trackedNetworks.entries.toList()
+        if (snapshot.isEmpty()) return null
+        val priorities = LinkedHashMap<Network, Int>(snapshot.size)
+        val validated = HashSet<Network>()
+        for ((network, st) in snapshot) {
+            priorities[network] = transportPriority(st.capabilities)
+            if (st.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                validated += network
+            }
+        }
+        return selectBestCandidate(
+            entries = priorities,
+            validatedKeys = validated,
+            osDefault = cm.activeNetwork,
+            previousPrimary = currentPrimary,
+            handleOf = { it.networkHandle }
+        )
     }
 
     private fun transportPriority(caps: NetworkCapabilities): Int = when {
@@ -179,6 +189,28 @@ class PhysicalNetworkTracker(
     }
 
     companion object {
+        // Deterministic tie-breaking prevents dual-Wi-Fi roaming from flapping primary network selection.
+        internal fun <K> selectBestCandidate(
+            entries: Map<K, Int>,
+            validatedKeys: Set<K>,
+            osDefault: K?,
+            previousPrimary: K?,
+            handleOf: (K) -> Long
+        ): K? {
+            if (entries.isEmpty()) return null
+            val pool = if (entries.keys.any { it in validatedKeys }) {
+                entries.entries.filter { it.key in validatedKeys }
+            } else {
+                entries.entries.toList()
+            }
+            return pool.maxWithOrNull(
+                compareBy<Map.Entry<K, Int>> { it.value }
+                    .thenBy { if (it.key == osDefault) 1 else 0 }
+                    .thenBy { if (it.key == previousPrimary) 1 else 0 }
+                    .thenBy { handleOf(it.key) }
+            )?.key
+        }
+
         // Excludes LAN/private/CGNAT/Fake-IP ranges so Wi-Fi gateway DNS IPs never stall after moving to 5G.
         fun isPublicUnicastDnsIp(addr: InetAddress): Boolean {
             if (addr.isAnyLocalAddress ||

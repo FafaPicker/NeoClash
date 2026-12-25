@@ -53,6 +53,7 @@ class Phase2CoreTest {
             tunStack = TunStack.GVISOR,
             tunMtu = 9000,
             enableIpv6 = true,
+            bypassLan = false,
             enableDnsOverride = true,
             appendSystemDns = true,
             customDomesticDirect = true,
@@ -78,6 +79,7 @@ class Phase2CoreTest {
         assertEquals("gvisor", obj["tun_stack"]?.jsonPrimitive?.content)
         assertEquals("9000", obj["tun_mtu"]?.jsonPrimitive?.content)
         assertEquals("true", obj["enable_ipv6"]?.jsonPrimitive?.content)
+        assertEquals("false", obj["bypass_lan"]?.jsonPrimitive?.content)
         assertEquals("true", obj["enable_dns_override"]?.jsonPrimitive?.content)
         assertEquals("192.168.31.1", obj["system_dns_servers"]?.jsonArray?.get(0)?.jsonPrimitive?.content)
         assertEquals("true", obj["custom_domestic_direct"]?.jsonPrimitive?.content)
@@ -85,8 +87,11 @@ class Phase2CoreTest {
         assertEquals("1800", obj["min_test_interval_sec"]?.jsonPrimitive?.content)
         assertEquals("https://mirror.example.invalid/", obj["rule_provider_mirror"]?.jsonPrimitive?.content)
         assertEquals("true", obj["unified_delay"]?.jsonPrimitive?.content)
-        assertEquals("true", obj["allow_insecure_tls"]?.jsonPrimitive?.content)
-        assertFalse(settings.copy(enforceTlsVerify = true).toOverrideConfig(19090, "unit-secret", emptyList()).allowInsecureTls)
+        assertEquals("false", obj["allow_insecure_tls"]?.jsonPrimitive?.content)
+        assertTrue(settings.copy(enforceTlsVerify = false).toOverrideConfig(19090, "unit-secret", emptyList()).allowInsecureTls)
+        assertFalse(UserSettings().appendSystemDns)
+        assertTrue(UserSettings().enforceTlsVerify)
+        assertTrue(UserSettings().toOverrideConfig(19090, "unit-secret", listOf("223.5.5.5")).systemDnsServers.isEmpty())
     }
 
     @Test
@@ -104,6 +109,40 @@ class Phase2CoreTest {
         assertFalse(AutomationReceiver.isAuthorized(enabled = true, expectedToken = "abc", providedToken = null))
         assertFalse(AutomationReceiver.isAuthorized(enabled = true, expectedToken = "abc", providedToken = "abd"))
         assertTrue(AutomationReceiver.isAuthorized(enabled = true, expectedToken = "token-123", providedToken = "token-123"))
+    }
+
+    @Test
+    fun automationBroadcastGate_shortCircuitsOnlyWhenExplicitlyDisabled() {
+        assertFalse(AutomationReceiver.shouldShortCircuitSynchronously(null))
+        assertFalse(AutomationReceiver.shouldShortCircuitSynchronously(true))
+        assertTrue(AutomationReceiver.shouldShortCircuitSynchronously(false))
+    }
+
+    @Test
+    fun physicalNetworkTracker_selectBestCandidate_breaksDualWifiTiesDeterministically() {
+        val handles = mapOf("wifi-a" to 10L, "wifi-b" to 20L, "cell-5g" to 30L)
+        val priorities = mapOf("wifi-a" to 2, "wifi-b" to 2, "cell-5g" to 1)
+
+        // Validated cellular beats unvalidated Wi-Fi.
+        assertEquals(
+            "cell-5g",
+            PhysicalNetworkTracker.selectBestCandidate(priorities, setOf("cell-5g"), null, null) { handles[it]!! }
+        )
+        // OS default breaks dual-Wi-Fi tie.
+        assertEquals(
+            "wifi-a",
+            PhysicalNetworkTracker.selectBestCandidate(priorities, setOf("wifi-a", "wifi-b"), "wifi-a", "wifi-b") { handles[it]!! }
+        )
+        // Previous primary provides hysteresis when OS default is absent/VPN.
+        assertEquals(
+            "wifi-a",
+            PhysicalNetworkTracker.selectBestCandidate(priorities, setOf("wifi-a", "wifi-b"), "tun0", "wifi-a") { handles[it]!! }
+        )
+        // Handle provides final deterministic tie-break.
+        assertEquals(
+            "wifi-b",
+            PhysicalNetworkTracker.selectBestCandidate(priorities, setOf("wifi-a", "wifi-b"), "tun0", null) { handles[it]!! }
+        )
     }
 
     @Test
