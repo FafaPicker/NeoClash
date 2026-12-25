@@ -46,9 +46,33 @@ import com.neoclash.core.ProxiesSnapshot
 import com.neoclash.core.VpnState
 import com.neoclash.data.ProxyMode
 import com.neoclash.data.ProxySnapshotStore
+import com.neoclash.data.SubscriptionProfile
 import com.neoclash.data.UserSettings
 import com.neoclash.ui.MainSessionViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+// Kotlin's runCatching swallows CancellationException, which leaks Compose cancellation messages into UI state.
+internal inline fun <R> runCatchingNonCancellation(block: () -> R): Result<R> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+internal fun resolveProxiesLoadKey(
+    state: VpnState,
+    controllerPort: Int,
+    settings: UserSettings?,
+    profiles: List<SubscriptionProfile>
+): String? {
+    if (settings == null) return null
+    val includeGlobal = settings.proxyMode == ProxyMode.GLOBAL
+    val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
+    return "$state:$controllerPort:$includeGlobal:${activeProfile?.id}:${activeProfile?.updatedAtEpochMs}"
+}
 
 @Composable
 fun ProxiesScreen(
@@ -58,7 +82,7 @@ fun ProxiesScreen(
 ) {
     val scope = rememberCoroutineScope()
     val coreStatus by app.coreController.status.collectAsStateWithLifecycle()
-    val settings by app.preferences.settingsFlow.collectAsStateWithLifecycle(initialValue = UserSettings())
+    val settingsState by app.preferences.settingsFlow.collectAsStateWithLifecycle(initialValue = null)
     val profiles by app.profileRepository.profiles.collectAsStateWithLifecycle()
 
     val snapshot = sessionVm.proxiesSnapshot
@@ -67,16 +91,28 @@ fun ProxiesScreen(
     var isTestingDelay by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    // Wait for DataStore's first emission so we don't briefly load profiles.firstOrNull() before switching to activeProfileId.
+    val settings = settingsState
+    val loadKey = resolveProxiesLoadKey(coreStatus.state, coreStatus.controllerPort, settings, profiles)
+    if (settings == null || loadKey == null) {
+        Box(
+            modifier = modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+
     val isActive = coreStatus.state == VpnState.ACTIVE && coreStatus.controllerPort > 0
     val includeGlobal = settings.proxyMode == ProxyMode.GLOBAL
     val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.firstOrNull()
-    val loadKey = "${coreStatus.state}:${coreStatus.controllerPort}:$includeGlobal:${activeProfile?.id}:${activeProfile?.updatedAtEpochMs}"
 
     suspend fun reloadProxies() {
         isLoading = true
         errorMessage = null
         if (isActive) {
-            runCatching {
+            runCatchingNonCancellation {
                 val fullSnapshot = app.apiClient.fetchProxies(includeGlobal = true)
                 activeProfile?.id?.let { app.proxySnapshotStore.saveLiveSnapshot(it, fullSnapshot) }
                 if (includeGlobal) {
@@ -95,7 +131,7 @@ fun ProxiesScreen(
                 errorMessage = err.message
             }
         } else if (activeProfile != null) {
-            runCatching {
+            runCatchingNonCancellation {
                 app.proxySnapshotStore.loadOfflineSnapshot(
                     profileId = activeProfile.id,
                     yamlFile = app.profileRepository.getYamlFile(activeProfile.id),
@@ -121,6 +157,7 @@ fun ProxiesScreen(
 
     LaunchedEffect(loadKey) {
         if (sessionVm.proxiesLoadedKey == loadKey && snapshot.groups.isNotEmpty()) {
+            errorMessage = null
             return@LaunchedEffect
         }
         reloadProxies()
@@ -293,16 +330,16 @@ fun ProxiesScreen(
                                                     }
                                                 )
                                                 sessionVm.proxiesSnapshot = optimistic
-                                                runCatching {
+                                                runCatchingNonCancellation {
                                                     app.apiClient.selectProxy(currentGroup.name, nodeName)
                                                 }.onSuccess {
                                                     launch {
-                                                        runCatching {
+                                                        runCatchingNonCancellation {
                                                             app.coreController.closeStaleGroupConnections(currentGroup.name, nodeName)
                                                         }
                                                     }
                                                     launch {
-                                                        runCatching {
+                                                        runCatchingNonCancellation {
                                                             app.proxySnapshotStore.saveLiveSnapshot(activeProfile.id, optimistic)
                                                         }
                                                     }
@@ -311,7 +348,7 @@ fun ProxiesScreen(
                                                     errorMessage = err.message
                                                 }
                                             } else {
-                                                runCatching {
+                                                runCatchingNonCancellation {
                                                     app.proxySnapshotStore.savePendingSelection(
                                                         profileId = activeProfile.id,
                                                         currentSnapshot = sessionVm.proxiesSnapshot,
@@ -343,7 +380,7 @@ fun ProxiesScreen(
                     scope.launch {
                         isTestingDelay = true
                         errorMessage = null
-                        runCatching {
+                        runCatchingNonCancellation {
                             val delays = app.apiClient.testGroupDelay(currentGroup.name)
                             if (delays.isNotEmpty()) {
                                 val updatedNodes = sessionVm.proxiesSnapshot.nodesByName.toMutableMap()
