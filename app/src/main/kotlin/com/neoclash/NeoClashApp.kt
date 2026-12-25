@@ -86,8 +86,11 @@ class NeoClashApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
-            sharedHttpClient.connectionPool.evictAll()
-            coreController.trimMemoryIfInitialized()
+            // Closing idle TLS sockets writes close_notify synchronously, causing NetworkOnMainThreadException on main.
+            appScope.launch {
+                sharedHttpClient.connectionPool.evictAll()
+                coreController.trimMemoryIfInitialized()
+            }
         }
     }
 }
